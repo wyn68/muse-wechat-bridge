@@ -69,6 +69,11 @@
     引用回复缓存: quote-cache.json (0600) 缓存近 30 天入站+出站
     原文映射 (隐私模式不入), 引用消息解析 quoted_text/被引用媒体
     路径进 inbox; cleanup 时被引用媒体豁免删除。
+  approval-remind 待审批微信提醒 (用法: approval-remind -, 事项摘要走
+                stdin; 微信任务卡在 Muse App 审批卡时 worker 调用,
+                主动推微信提醒主人打开 App 点允许, 微信回「允许」无效;
+                同事项 30 分钟内只推一次去重, 夜间安静时段也推
+                ——主人正在等这件事, 属紧急例外, 文案会注明)
   smoke-test    端到端自检 (只读; --send-test 才真发主动推送测试)
   doctor        一键验收 (preflight+smoke-test+health 汇总,
                 零 FAIL 通过; --json 输出 JSON)
@@ -432,6 +437,7 @@ DEAD_LETTER_FILE = os.path.join(HERE, "dead-letter.json")
 ALLOWED_SENDERS_FILE = os.path.join(HERE, "allowed-senders.json")
 LAST_CONTEXTS_FILE = os.path.join(HERE, "last-contexts.json")
 PENDING_CONFIRM_FILE = os.path.join(HERE, "pending-confirmations.json")
+APPROVAL_REMINDERS_FILE = os.path.join(HERE, "approval-reminders.json")
 FILE_INDEX_MAX = 500
 BACKLOG_ALERT_SECONDS = 300  # 未处理超 5 分钟且无活跃认领=Agent 积压
 DELIVERY_ECHO_TIMEOUT_SECONDS = 120
@@ -3524,6 +3530,7 @@ def collect_health(now=None, with_probe=False):
         "active_tasks": len(active),
         "unknown_senders": unknown_senders_summary(),
         "dead_letter": dead_letter_summary(),
+        "approval_reminder": approval_reminder_summary(now),
         "whitelist_senders": len(allowed_senders()),
         "failed_tasks": len(failed_task_list()),
         "agent_backlog": agent_backlog_info(now),
@@ -9431,6 +9438,78 @@ def _unprocessed_ids():
     return ids
 
 
+# ---------- 待审批微信提醒 (2026-12-13) ----------
+# 审批卡只能在 Muse App 点允许, 微信回「允许」无效。微信任务卡在
+# 审批/权限等待时 worker 调 approval-remind 主动推微信提醒, 避免
+# 干等; 同事项 30 分钟内只推一次; 夜间也推 (正在等, 紧急例外)。
+
+APPROVAL_REMIND_DEDUPE_SECONDS = 1800
+
+
+def _approval_reminders():
+    data = load_json(APPROVAL_REMINDERS_FILE) or {}
+    items = data.get("reminders") if isinstance(data, dict) else None
+    return items if isinstance(items, list) else []
+
+
+def approval_reminder_summary(now=None):
+    now = now or time.time()
+    items = [r for r in _approval_reminders() if r.get("sent_at")]
+    if not items:
+        return {"last_reminded_at": None, "age_seconds": None,
+                "count_24h": 0, "last_summary": None}
+    last = max(items, key=lambda r: r["sent_at"])
+    return {
+        "last_reminded_at": int(last["sent_at"]),
+        "age_seconds": int(now - last["sent_at"]),
+        "count_24h": sum(1 for r in items
+                         if r["sent_at"] >= now - 86400),
+        "last_summary": last.get("summary"),
+    }
+
+
+def approval_remind(summary, send_fn=None, now=None):
+    now = now or time.time()
+    summary = " ".join((summary or "").split())[:200]
+    if not summary:
+        return {"ok": False, "error": "事项摘要为空"}
+    key = hashlib.sha256(summary.encode("utf-8")).hexdigest()[:16]
+    items = _approval_reminders()
+    for r in items:
+        if r.get("key") == key and r.get("sent_at") and \
+                now - r["sent_at"] < APPROVAL_REMIND_DEDUPE_SECONDS:
+            return {"ok": True, "deduped": True, "summary": summary,
+                    "last_reminded_at": int(r["sent_at"]),
+                    "note": "同事项 30 分钟内已提醒过, 不重复推"}
+    quiet = is_quiet_now(now)
+    text = (f"主人，这件事需要你在 Muse App 点一下允许，"
+            f"我这边等你点完继续：{summary}\n"
+            "微信里回「允许」不算数哦，审批只能在 App 里点；"
+            "点完不用告诉我，我会自动继续。")
+    if quiet:
+        text += "\n（夜间也提醒，是因为你正在等这件事。）"
+    send = send_fn or (lambda s: _proactive_send_core(s, force=True))
+    result = dict(send(text) or {})
+    if result.get("ok"):
+        items = [r for r in items
+                 if now - (r.get("sent_at") or 0) < 7 * 86400]
+        items.append({"key": key, "summary": summary,
+                      "sent_at": int(now), "quiet": quiet})
+        save_json(APPROVAL_REMINDERS_FILE,
+                  {"reminders": items[-100:]}, mode=0o600)
+    result.update({"summary": summary, "deduped": False,
+                   "quiet_hours_exception": quiet})
+    return result
+
+
+def cmd_approval_remind(args):
+    summary = sys.stdin.read() if (not args or "-" in args) \
+        else " ".join(args)
+    result = approval_remind(summary)
+    print(json.dumps(result, ensure_ascii=False))
+    return 0 if result.get("ok") else 1
+
+
 def cmd_wait_next(args):
     """守候机制 (warm-wait): 回复完一批后轮询 inbox 等下一批。
     有未处理新消息输出 NEW_MESSAGES (worker 立即 claim-pending 继续,
@@ -10176,6 +10255,8 @@ def main():
         return cmd_quota_refresh()
     if cmd == "proactive-send":
         return cmd_proactive_send(sys.argv[2:] or ["-"])
+    if cmd == "approval-remind":
+        return cmd_approval_remind(sys.argv[2:])
     if cmd == "wait-next":
         return cmd_wait_next(sys.argv[2:])
     if cmd == "smoke-test":
