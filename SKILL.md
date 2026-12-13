@@ -70,7 +70,7 @@ python3 bridge.py preflight                  # 环境预检 (未绑定时凭据�
 
 绑定与收发：`qr`、`bind-wait <qrcode>`、`poll`、`send`、`typing`、`send-image/send-file/send-video/send-voice/send-media`、`speak`（TTS 转 mp3 文件发）、`proactive-send -`、`wait-next`、`claim`、`claim-pending`、`analyze <文件>`。
 任务与提醒：`task-start/task-update/task-done/task-list`、`remind-add/remind-list/remind-due/remind-notified`、`daily-stats`、`game-state`、`minutes-state`、`run-code`。
-运维：`status`、`health`、`doctor [--json]`（一键验收零 FAIL）、`self-check [--dry-run]`、`smoke-test [--send-test]`、`preflight`、`file-index [关键词]`（文件索引查询）、`alert-check`、`cleanup [--dry-run]`、`settings`、`memory-status`、`memory-consolidated`、`usage-insights`、`quota-refresh`（可选）、`send-ledger-repair`、`unknown-senders`。
+运维：`status`、`health`、`doctor [--json]`（一键验收零 FAIL）、`self-check [--dry-run]`、`smoke-test [--send-test]`、`preflight`、`file-index [关键词]`（文件索引查询）、`alert-check`、`cleanup [--dry-run]`、`settings`、`memory-status`、`memory-consolidated`、`usage-insights`、`quota-refresh`（可选）、`send-ledger-repair`、`unknown-senders`、`dead-letter`、`whitelist-list/add/remove`（增删须主聊天批准带 `--approved-main-chat`，微信绝不批准）、`queue-status`、`task-fail/cancel/status/check-cancel/supplements/retry`、`doctor --drill`（冷死亡只读演练）。微信快捷指令新增「死信/重放死信 序号/确认重放」「重试任务/重试 序号/确认重试」「/stop」「/queue」，均先确认后执行防重复副作用；长任务进度 `task-update --percent/--stage/--notify` 节流推送；补充消息折叠进进行中任务。细则见 bridge/hook-features/reliability.md（诚实红线与主聊天静默规则也在其中）。
 无参数运行 `python3 bridge.py` 打印完整说明。
 
 ## 可选配置（环境变量，未配置不影响核心）

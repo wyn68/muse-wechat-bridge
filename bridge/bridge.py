@@ -298,7 +298,7 @@
       (回「存」存 ~/workspace/notes/minutes-*.md);
       「纪要取消」放弃。隐私模式不开纪要, 收集期快捷指令仍可用。
   42. 文件床云盘管理: 「云盘」走 worker 汇总本地已知直链 (album/
-      pending-save/outbox); Imgbed 连接器只有上传、无列目录/删除
+      pending-save/outbox); Filebed 连接器只有上传、无列目录/删除
       接口 (已读 CONNECTOR.md 确认), 不编造。「删文件 <文件名>」
       先回确认存 delete-pending.json, 主人回「确认删」才处理,
       因 API 不支持删除如实说明直链仍有效, 绝不无确认删除。
@@ -330,6 +330,31 @@
       worker 基于统计提案 3-5 条, 用户批准后才实现 (小而安全
       的文案/阈值微调可自动做并汇报); 每周日晚分析 cron 存
       insights-日期.md 并在主聊天提案, 不主动发微信。
+
+中优先级 6-15 (2026-12-13, 只借机制):
+  6 死信队列 dead-letter.json (0600): 最终发送失败/静默丢弃/
+    积压超时入队 (隐私模式不入), 「死信」看列表, 「重放死信 序号」
+    先确认再「确认重放」, 账本幂等防重复重放; health 暴露计数。
+  7 媒体 Range 断点续传: CDN 下载分段 Range + .part 临时文件与
+    offset 记录, 中断续传, Range 不支持时回退整包下载。
+  8 多发送者白名单 allowed-senders.json: 默认只有绑定主人;
+    whitelist-add/remove 必须带 --approved-main-chat (只能主聊天
+    批准, 微信里绝不批准); per-sender last-contexts.json 存档,
+    proactive-send --to <sender-id> 选目标 (默认主人)。
+  9 失败任务重试: task-fail 登记失败, 「重试任务」列失败任务,
+    「重试 序号」确认后重新唤醒 worker (防重复副作用)。
+  10 阶梯进度: task-update --percent/--stage/--notify 主动推送
+    进度, 阶段变化或约 2 分钟节流, 夜间安静抑制非紧急。
+  11 会话控制: 「/stop」/「停下当前任务」只取消当前长任务
+    (绝不停服务/守护), worker 用 task-check-cancel 检查点确认;
+    「/queue」/「队列」看排队批次/未处理/进行中。
+  12 冷死亡演练: doctor --drill 只读模拟 (服务恢复路径/游标
+    损坏隔离/账本损坏 fail-closed/token 过期), 不真停服务。
+  13 补充折叠: 长任务进行中以「补充/另外/还有/对了/顺便」开头的
+    消息登记为该任务 supplement, claim-pending 带出, worker
+    检查点 task-supplements 读取, 不另开重复任务。
+  14/15 诚实红线与主聊天静默规则: 见 hook 指令与
+    hook-features/reliability.md。
 
 凭据存放在同目录 credentials.json (0600), 含 bot_token, 切勿外泄。
 协议来源: 腾讯官方 @tencent-weixin/openclaw-weixin 包的公开协议规格。
@@ -403,6 +428,10 @@ PROBE_STATE_FILE = os.path.join(HERE, "probe-state.json")
 UNKNOWN_SENDERS_FILE = os.path.join(HERE, "unknown-senders.json")
 FILE_INDEX_FILE = os.path.join(HERE, "file-index.json")
 FILE_INDEX_SEARCH_FILE = os.path.join(HERE, "file-index-search.json")
+DEAD_LETTER_FILE = os.path.join(HERE, "dead-letter.json")
+ALLOWED_SENDERS_FILE = os.path.join(HERE, "allowed-senders.json")
+LAST_CONTEXTS_FILE = os.path.join(HERE, "last-contexts.json")
+PENDING_CONFIRM_FILE = os.path.join(HERE, "pending-confirmations.json")
 FILE_INDEX_MAX = 500
 BACKLOG_ALERT_SECONDS = 300  # 未处理超 5 分钟且无活跃认领=Agent 积压
 DELIVERY_ECHO_TIMEOUT_SECONDS = 120
@@ -462,12 +491,15 @@ CONTEXT_TOKEN_TTL_SECONDS = int(4.5 * 3600)  # 生产实测经验值
 CONTEXT_TOKEN_WARN_SECONDS = 1800  # 剩余 <30 分钟预警
 
 
-def context_token_age_info(now=None):
+def context_token_age_info(now=None, sender_id=None):
     """context_token 年龄/预计过期 (不含 token 明文)。
     借鉴 muse-wechat-ilink-skill 生产经验: context_token 约
     4.5 小时过期, 发任意一句微信即刷新、不用重扫。"""
     now = now or time.time()
-    data = load_json(LAST_CONTEXT_FILE) or {}
+    if sender_id:
+        data = (load_json(LAST_CONTEXTS_FILE) or {}).get(str(sender_id)) or {}
+    else:
+        data = load_json(LAST_CONTEXT_FILE) or {}
     saved_at = data.get("saved_at")
     if not data.get("context_token") or not saved_at:
         return {"saved": False, "age_seconds": None,
@@ -494,16 +526,36 @@ def save_last_context(from_user, context_token, message_id=None,
                       saved_at=None):
     if not from_user or not context_token:
         return False
-    save_json(LAST_CONTEXT_FILE, {
+    entry = {
         "from_user_id": from_user,
         "context_token": context_token,
         "message_id": str(message_id) if message_id else None,
         "saved_at": int(saved_at or time.time()),
-    }, mode=0o600)
+    }
+    save_json(LAST_CONTEXT_FILE, entry, mode=0o600)
+    # 8: per-sender 存档, proactive-send --to 按发送者选目标
+    try:
+        archive = load_json(LAST_CONTEXTS_FILE) or {}
+        if not isinstance(archive, dict):
+            archive = {}
+        archive[str(from_user)] = entry
+        save_json(LAST_CONTEXTS_FILE, archive, mode=0o600)
+    except Exception as e:
+        log(f"last-contexts: archive failed err={e}")
     return True
 
 
-def load_last_context():
+def load_last_context(sender_id=None):
+    if sender_id:
+        archive = load_json(LAST_CONTEXTS_FILE) or {}
+        entry = archive.get(str(sender_id)) if isinstance(archive, dict) else None
+        if isinstance(entry, dict) and entry.get("context_token"):
+            return entry
+        legacy = load_json(LAST_CONTEXT_FILE) or {}
+        if str(legacy.get("from_user_id")) == str(sender_id) \
+                and legacy.get("context_token"):
+            return legacy
+        return None
     data = load_json(LAST_CONTEXT_FILE)
     if isinstance(data, dict) and data.get("context_token") \
             and data.get("from_user_id"):
@@ -650,11 +702,347 @@ def cmd_unknown_senders(args):
         "summary": unknown_senders_summary(),
         "senders": rows,
         "approve_hint": ("批准只能在主聊天经主人确认后由助手改白名单"
-                         " (credentials.json 的 ilink_user_id) 或重新"
-                         "扫码绑定; 微信里绝不批准/回复陌生人。"
+                         " (whitelist-add <id> --approved-main-chat)"
+                         " 或重新扫码绑定; 微信里绝不批准/回复陌生人。"
                          "审阅后可用 unknown-senders --clear-all 清空"),
     }, ensure_ascii=False))
     return 0
+
+
+
+# ---------- 中优先级 6/8/9/11: 死信/白名单/确认流/队列 ----------
+# 只借机制。死信/白名单/确认文件均 0600; 隐私模式内容绝不入死信;
+# 白名单增删只能主聊天批准 (--approved-main-chat), 微信绝不批准。
+
+DEAD_LETTER_MAX = 200
+BACKLOG_DEAD_LETTER_SECONDS = 1800  # 未处理超 30 分钟入死信
+CONFIRM_TTL_SECONDS = 300
+
+
+def _locked_json(path, default, fn):
+    fd = os.open(path + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        data = load_json(path)
+        if not isinstance(data, type(default)):
+            data = json.loads(json.dumps(default))
+        result, changed = fn(data)
+        if changed:
+            save_json(path, data, mode=0o600)
+        return result
+    finally:
+        os.close(fd)
+
+
+def dead_letter_add(kind="text", source="send", reason="send_failed",
+                    text=None, path=None, batch_ids=None, error=None,
+                    message_id=None, replayable=True, now=None):
+    """最终失败入死信 (0600, 元信息+摘要+可重放正文截断 4000 字)。
+    隐私模式不入; 同 message_id+reason 的积压死信去重。失败不抛。"""
+    try:
+        if privacy_mode_on() and not _outbox_privacy_exempt:
+            return None
+    except Exception:
+        pass
+    now = int(now or time.time())
+    summary = (text or path or "")[:200]
+    def fn(data):
+        entries = data.setdefault("entries", [])
+        if message_id and any(e.get("message_id") == str(message_id)
+                              and e.get("reason") == reason
+                              and e.get("status") == "pending"
+                              for e in entries):
+            return None, False
+        entry = {
+            "id": f"dl-{now}-{secrets.token_hex(3)}",
+            "kind": kind, "source": source, "reason": reason,
+            "status": "pending", "created_at": now,
+            "summary": summary,
+            "text": (text or "")[:4000] or None,
+            "path": path,
+            "batch_ids": [str(b) for b in (batch_ids or [])],
+            "message_id": str(message_id) if message_id else None,
+            "error": str(error)[:300] if error else None,
+            "replayable": bool(replayable and (text or message_id)),
+            "replay_attempts": 0,
+        }
+        entries.append(entry)
+        del entries[:-DEAD_LETTER_MAX]
+        return entry, True
+    try:
+        entry = _locked_json(DEAD_LETTER_FILE, {"entries": []}, fn)
+        if entry:
+            log(f"dead-letter: added id={entry['id']} reason={reason} "
+                f"source={source}")
+        return entry
+    except Exception as e:
+        log(f"dead-letter: add failed err={e}")
+        return None
+
+
+def dead_letter_list(status="pending"):
+    data = load_json(DEAD_LETTER_FILE) or {}
+    entries = data.get("entries") if isinstance(data, dict) else []
+    rows = [e for e in (entries or []) if isinstance(e, dict)]
+    if status:
+        rows = [e for e in rows if e.get("status") == status]
+    return sorted(rows, key=lambda e: e.get("created_at") or 0)
+
+
+def dead_letter_summary():
+    rows = dead_letter_list(status=None)
+    return {"pending": sum(1 for e in rows if e.get("status") == "pending"),
+            "total": len(rows),
+            "oldest_pending_at": min(
+                (e.get("created_at") or 0 for e in rows
+                 if e.get("status") == "pending"), default=None) or None}
+
+
+def dead_letter_sweep_backlog(now=None):
+    """积压超时 (未处理 >30 分钟) 入死信, 去重; 隐私占位不入正文。"""
+    now = now or time.time()
+    processed = _processed_ids()
+    added = 0
+    for line in _read_lines(INBOX_FILE):
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        mid = str(rec.get("message_id"))
+        if mid in processed or rec.get("privacy"):
+            continue
+        if now - (rec.get("received_at") or now) > BACKLOG_DEAD_LETTER_SECONDS:
+            if dead_letter_add(kind="inbound", source="backlog",
+                               reason="backlog_timeout",
+                               text=(rec.get("text") or "")[:500],
+                               message_id=mid, now=int(now)):
+                added += 1
+    return added
+
+
+def _dead_letter_set(entry_id, **fields):
+    def fn(data):
+        for e in data.get("entries") or []:
+            if e.get("id") == entry_id:
+                e.update(fields)
+                return dict(e), True
+        return None, False
+    return _locked_json(DEAD_LETTER_FILE, {"entries": []}, fn)
+
+
+def dead_letter_replay(index=None, entry_id=None):
+    """确认后重放一条死信。出站文本走发送账本幂等键 dead-letter:<id>,
+    已重放成功的不再发; 入站积压重放=清认领让 worker 重新认领。"""
+    rows = dead_letter_list()
+    entry = None
+    if entry_id:
+        entry = next((e for e in rows if e.get("id") == entry_id), None)
+    elif index and 1 <= index <= len(rows):
+        entry = rows[index - 1]
+    if not entry:
+        return {"ok": False, "error": "死信不存在或已处理"}
+    if not entry.get("replayable"):
+        return {"ok": False, "error": "这条死信只有元信息, 不能自动重放, "
+                                      "请手动补发"}
+    _dead_letter_set(entry["id"], status="replaying",
+                     replay_attempts=int(entry.get("replay_attempts") or 0) + 1,
+                     last_replay_at=int(time.time()))
+    if entry.get("kind") == "inbound" and entry.get("message_id"):
+        claim = os.path.join(CLAIMS_DIR, str(entry["message_id"]))
+        try:
+            os.utime(claim, (0, 0))  # 认领失效, worker 可接管
+        except OSError:
+            pass
+        _dead_letter_set(entry["id"], status="replayed",
+                         replayed_at=int(time.time()))
+        return {"ok": True, "replayed": entry["id"], "kind": "inbound",
+                "note": "已放行重新认领, worker 下一轮会处理"}
+    ctx = load_last_context()
+    c = creds()
+    if not ctx or not c or not c.get("bot_token"):
+        _dead_letter_set(entry["id"], status="pending")
+        return {"ok": False, "error": "无可用 context_token 存档, "
+                                      "先发一句微信刷新再重放"}
+    result = send_text_with(
+        c["bot_token"], api_base(c), ctx["from_user_id"], entry["text"],
+        ctx["context_token"], source="dead-letter-replay",
+        idempotency_key=f"dead-letter:{entry['id']}")
+    if result.get("ok"):
+        _dead_letter_set(entry["id"], status="replayed",
+                         replayed_at=int(time.time()))
+        return {"ok": True, "replayed": entry["id"], **result}
+    _dead_letter_set(entry["id"], status="pending",
+                     error=str(result.get("error") or result.get("errmsg"))[:300])
+    return {"ok": False, "error": result.get("error") or result.get("errmsg"),
+            "note": "重放仍失败, 死信保留待再次确认重放"}
+
+
+def _confirm_set(kind, ref):
+    def fn(data):
+        data[kind] = {"ref": ref, "created_at": int(time.time()),
+                      "expires_at": int(time.time()) + CONFIRM_TTL_SECONDS}
+        return True, True
+    return _locked_json(PENDING_CONFIRM_FILE, {}, fn)
+
+
+def _confirm_take(kind):
+    def fn(data):
+        item = data.pop(kind, None)
+        if not item or time.time() > (item.get("expires_at") or 0):
+            return None, bool(item)
+        return item.get("ref"), True
+    return _locked_json(PENDING_CONFIRM_FILE, {}, fn)
+
+
+def _quick_dead_letter_text():
+    rows = dead_letter_list()
+    if not rows:
+        return "主人，死信队列是空的，没有发送失败积压。"
+    lines = [f"主人，死信队列有 {len(rows)} 条（待处理）："]
+    for n, e in enumerate(rows[-10:], max(1, len(rows) - 9)):
+        when = time.strftime("%m-%d %H:%M",
+                             time.localtime(e.get("created_at") or 0))
+        lines.append(f"{n}. [{e.get('reason')}] {when} "
+                     f"{(e.get('summary') or '')[:60]}")
+    lines.append("重放发 `重放死信 序号`，我会先跟你确认再发，"
+                 "不会重复发送。")
+    return "\n\n".join(lines)
+
+
+def _quick_dead_letter_replay_ask(index):
+    rows = dead_letter_list()
+    if not (1 <= index <= len(rows)):
+        return "主人，这个序号不在死信列表里，发 `死信` 看最新列表。"
+    e = rows[index - 1]
+    if not e.get("replayable"):
+        return "主人，这条死信只有元信息、没有可重放正文，没法自动重发。"
+    _confirm_set("dead_letter_replay", e["id"])
+    return (f"主人，确认重放这条吗？\n\n> {(e.get('summary') or '')[:120]}"
+            "\n\n回 `确认重放` 我就发（5 分钟内有效，账本防重复）；"
+            "不回就不会发。")
+
+
+def _quick_dead_letter_replay_confirm():
+    ref = _confirm_take("dead_letter_replay")
+    if not ref:
+        return "主人，没有待确认的重放（可能已过期），先发 `重放死信 序号`。"
+    result = dead_letter_replay(entry_id=ref)
+    if result.get("ok"):
+        return "主人，死信已重放成功。"
+    return f"主人，重放没成功：{result.get('error')}。死信还留着，可稍后再试。"
+
+
+# ----- 8 多发送者白名单 -----
+def owner_sender_id():
+    c = creds() or {}
+    return str(c.get("ilink_user_id")) if c.get("ilink_user_id") else None
+
+
+def allowed_senders():
+    """默认只有绑定主人; allowed-senders.json 里的经主聊天批准者追加。"""
+    result = []
+    owner = owner_sender_id()
+    if owner:
+        result.append(owner)
+    data = load_json(ALLOWED_SENDERS_FILE) or {}
+    for sid in (data.get("senders") or []) if isinstance(data, dict) else []:
+        if sid and str(sid) not in result:
+            result.append(str(sid))
+    return result
+
+
+def cmd_whitelist(action, args):
+    approved = "--approved-main-chat" in args
+    ids = [a for a in args if not a.startswith("--")]
+    if action == "list":
+        owner = owner_sender_id()
+        rows = [{"sender_masked": _mask_sender_id(s),
+                 "is_owner": s == owner} for s in allowed_senders()]
+        print(json.dumps({"ok": True, "senders": rows,
+                          "note": "增删只能主聊天批准后用 "
+                                  "whitelist-add/remove "
+                                  "--approved-main-chat; 微信绝不批准"},
+                         ensure_ascii=False))
+        return 0
+    if not approved:
+        print(json.dumps({"ok": False, "error":
+                          "拒绝: 白名单增删必须经主聊天批准并带 "
+                          "--approved-main-chat; 微信里绝不批准"},
+                         ensure_ascii=False))
+        return 1
+    if not ids:
+        print(json.dumps({"ok": False, "error": "missing sender id"},
+                         ensure_ascii=False))
+        return 1
+    sid = ids[0]
+    if action == "remove" and sid == owner_sender_id():
+        print(json.dumps({"ok": False, "error": "不能移除绑定主人"},
+                         ensure_ascii=False))
+        return 1
+    def fn(data):
+        senders = [str(x) for x in (data.get("senders") or [])]
+        if action == "add" and sid not in senders:
+            senders.append(sid)
+        if action == "remove":
+            senders = [x for x in senders if x != sid]
+        data["senders"] = senders
+        data["updated_at"] = int(time.time())
+        return senders, True
+    senders = _locked_json(ALLOWED_SENDERS_FILE, {"senders": []}, fn)
+    print(json.dumps({"ok": True, "action": action,
+                      "sender_masked": _mask_sender_id(sid),
+                      "extra_senders": len(senders)}, ensure_ascii=False))
+    return 0
+
+
+def resolve_to_user(context_token, default=None):
+    """按 context_token 在 per-sender 存档里找收件人 (多发送者回复
+    发回原发送者); 找不到回退主人。不打印 token。"""
+    if context_token:
+        archive = load_json(LAST_CONTEXTS_FILE) or {}
+        if isinstance(archive, dict):
+            for sid, entry in archive.items():
+                if isinstance(entry, dict) and \
+                        entry.get("context_token") == context_token:
+                    return sid
+    return default or owner_sender_id()
+
+
+# ----- 11 队列 -----
+def queue_status():
+    entries = load_json(ACTIVE_BATCHES_FILE) or []
+    batches = [e for e in entries if isinstance(e, dict)] \
+        if isinstance(entries, list) else []
+    unprocessed = _unprocessed_ids()
+    try:
+        active = task_list()
+    except Exception:
+        active = []
+    return {"queued_batches": len(batches),
+            "batch_message_ids": [e.get("message_ids") or []
+                                  for e in batches],
+            "unprocessed": len(unprocessed),
+            "active_tasks": [{"message_id": t.get("message_id"),
+                              "description": t.get("description"),
+                              "progress": t.get("progress"),
+                              "percent": t.get("percent"),
+                              "stage": t.get("stage")} for t in active],
+            "dead_letter_pending": dead_letter_summary()["pending"]}
+
+
+def _quick_queue_text():
+    q = queue_status()
+    lines = ["主人，现在的队列：", "",
+             "| 项目 | 数量 |", "| --- | --- |",
+             f"| 排队批次 | {q['queued_batches']} |",
+             f"| 未处理消息 | {q['unprocessed']} |",
+             f"| 进行中任务 | {len(q['active_tasks'])} |",
+             f"| 死信待处理 | {q['dead_letter_pending']} |"]
+    for t in q["active_tasks"]:
+        pct = f" {t['percent']}%" if t.get("percent") is not None else ""
+        lines += ["", f"- {t.get('description', '')}{pct}"
+                      f"（{t.get('progress', '')}）"]
+    return "\n".join(lines)
 
 
 # ---------- 发件记录 (优化 3) + 长任务登记 (优化 2) ----------
@@ -1404,6 +1792,10 @@ _STATE_JSON_SPECS = [
     ("cursor-pending.json", dict, True),
     ("probe-state.json", dict, True),
     ("unknown-senders.json", dict, True),
+    ("dead-letter.json", dict, True),
+    ("allowed-senders.json", dict, True),
+    ("last-contexts.json", dict, True),
+    ("pending-confirmations.json", dict, True),
     ("file-index.json", list, True),
     ("file-index-search.json", dict, True),
     ("send-ledger.json", dict, False),
@@ -1971,7 +2363,87 @@ def doctor():
             "checks": checks, "checked_at": int(time.time())}
 
 
+def doctor_drill():
+    """12 冷死亡演练 (只读模拟, 不真停服务): 服务恢复路径/游标损坏
+    隔离/账本损坏 fail-closed/token 过期/白名单默认/死信可读。
+    临时文件在系统 temp 目录, 演练完删除, 不动真实状态。"""
+    import tempfile
+    checks = []
+    def add(name, ok, detail):
+        checks.append({"name": name, "ok": bool(ok), "detail": detail,
+                       "verdict": "PASS" if ok else "FAIL"})
+    svc = _service_status()
+    unit_path = os.path.join(HERE, "wechat-bridge.service")
+    unit_text = ""
+    try:
+        with open(unit_path, encoding="utf-8") as f:
+            unit_text = f.read()
+    except OSError:
+        pass
+    add("service_recovery_path",
+        svc["ok"] and "Restart=" in unit_text,
+        f"systemd={svc['state']}, unit 含 Restart 策略="
+        f"{'Restart=' in unit_text} (模拟: 进程死后 systemd 拉起, "
+        "守护 cron 复检; 未真停服务)")
+    with tempfile.TemporaryDirectory() as tmp:
+        cursor = os.path.join(tmp, "cursor.json")
+        with open(cursor, "w", encoding="utf-8") as f:
+            f.write("{corrupt")
+        status = _file_json_status(cursor, dict)
+        isolated = isolate_corrupt_file(cursor, "drill")
+        add("cursor_corrupt_isolation",
+            status == "corrupt" and isolated
+            and os.path.exists(isolated) and not os.path.exists(cursor),
+            "损坏游标可隔离保留现场, poll 从空游标重拉靠 inbox 去重")
+        ledger = os.path.join(tmp, "send-ledger.json")
+        with open(ledger, "w", encoding="utf-8") as f:
+            f.write("not json")
+        global SEND_LEDGER_FILE
+        saved = SEND_LEDGER_FILE
+        try:
+            SEND_LEDGER_FILE = ledger
+            try:
+                ledger_begin("drill:key")
+                add("ledger_corrupt_fail_closed", False,
+                    "损坏账本未拒绝发送!")
+            except LedgerCorruptError:
+                add("ledger_corrupt_fail_closed", True,
+                    "损坏账本 fail-closed 拒绝发送, 需人工 repair")
+        finally:
+            SEND_LEDGER_FILE = saved
+    info = context_token_age_info(
+        now=time.time() + CONTEXT_TOKEN_TTL_SECONDS + 3600)
+    add("context_token_stale_detection",
+        (not info["saved"]) or info["expired_est"],
+        "token 超预计 TTL 能被识别为过期 (发一句微信刷新, 不用重扫)"
+        if info["saved"] else "尚无 token 存档, 过期判定逻辑就绪")
+    owner = owner_sender_id()
+    add("whitelist_default_owner_only",
+        bool(owner) and owner in allowed_senders(),
+        f"白名单共 {len(allowed_senders())} 人 (默认仅主人, "
+        "增删须主聊天批准)")
+    add("dead_letter_readable", isinstance(dead_letter_summary(), dict),
+        f"死信待处理 {dead_letter_summary()['pending']} 条")
+    ok = all(c["ok"] for c in checks)
+    return {"ok": ok, "drill": True,
+            "pass_count": sum(1 for c in checks if c["ok"]),
+            "fail_count": sum(1 for c in checks if not c["ok"]),
+            "checks": checks, "checked_at": int(time.time())}
+
+
 def cmd_doctor(args):
+    if "--drill" in args:
+        report = doctor_drill()
+        if "--json" in args:
+            print(json.dumps(report, ensure_ascii=False))
+        else:
+            for ch in report["checks"]:
+                print(f"{ch['verdict']} [drill] {ch['name']}: {ch['detail']}")
+            print(f"doctor --drill: "
+                  f"{'全部 PASS' if report['ok'] else '有 FAIL'}"
+                  f"（PASS {report['pass_count']}/{len(report['checks'])}，"
+                  "只读模拟未停服务）")
+        return 0 if report["ok"] else 1
     report = doctor()
     if "--json" in args:
         print(json.dumps(report, ensure_ascii=False))
@@ -2159,11 +2631,12 @@ def _tasks_locked(fn):
         result, changed = fn(tasks)
         if changed:
             # 已完成任务只留最近 20 条, 防文件无限长
-            done = sorted((t for t in tasks.values()
-                           if t.get("status") == "done"),
-                          key=lambda t: t.get("finished_at", 0))
-            for old in done[:-20]:
-                tasks.pop(old.get("message_id"), None)
+            for _st in ("done", "failed", "cancelled"):
+                done = sorted((t for t in tasks.values()
+                               if t.get("status") == _st),
+                              key=lambda t: t.get("finished_at", 0))
+                for old in done[:-20]:
+                    tasks.pop(old.get("message_id"), None)
             save_json(TASKS_FILE, tasks, mode=0o600)
         return result
     finally:
@@ -2181,21 +2654,239 @@ def task_start(message_id, description):
             "status": "active",
             "started_at": now,
             "updated_at": now,
+            "supplements": [],
+            "retry_count": 0,
+            "percent": None,
+            "stage": None,
         }
         return tasks[str(message_id)], True
     return _tasks_locked(fn)
 
 
-def task_update(message_id, progress):
+PROGRESS_NOTIFY_MIN_SECONDS = 120  # 阶梯进度节流: 同阶段约 2 分钟一次
+
+
+def task_update(message_id, progress, percent=None, stage=None,
+                notify=False):
+    """更新进度; --percent/--stage 阶梯进度, notify 时主动推送
+    (阶段变化立即推, 同阶段 2 分钟节流, 夜间安静抑制非紧急)。"""
     def fn(tasks):
         task = tasks.get(str(message_id))
         if not task:
             return None, False
+        if task.get("status") == "cancelled":
+            return dict(task), False
         task["progress"] = progress
         task["status"] = "active"
+        if percent is not None:
+            task["percent"] = max(0, min(100, int(percent)))
+        if stage:
+            task["stage"] = stage
         task["updated_at"] = int(time.time())
-        return task, True
+        return dict(task), True
+    task = _tasks_locked(fn)
+    if task is None or not notify:
+        return task
+    if task.get("status") == "cancelled":
+        task["_notify"] = {"sent": False, "reason": "cancelled"}
+        return task
+    now = time.time()
+    stage_changed = bool(stage) and \
+        stage != task.get("last_notified_stage")
+    throttled = not stage_changed and \
+        now - (task.get("last_notify_at") or 0) < PROGRESS_NOTIFY_MIN_SECONDS
+    if throttled:
+        task["_notify"] = {"sent": False, "reason": "throttled"}
+        return task
+    try:
+        quiet = is_quiet_now()
+    except Exception:
+        quiet = False
+    if quiet:
+        task["_notify"] = {"sent": False, "reason": "quiet_hours"}
+        return task
+    pct = f"（{task['percent']}%）" if task.get("percent") is not None else ""
+    text = (f"主人，任务进度：{task.get('description', '')}{pct}\n"
+            f"{task.get('stage') or progress}")
+    result = _proactive_send_core(text)
+    def mark(tasks):
+        t = tasks.get(str(message_id))
+        if t and result.get("ok"):
+            t["last_notify_at"] = int(now)
+            t["last_notified_stage"] = task.get("stage")
+            return dict(t), True
+        return dict(t) if t else None, False
+    updated = _tasks_locked(mark) or task
+    updated["_notify"] = {"sent": bool(result.get("ok")),
+                          "error": result.get("error")}
+    return updated
+
+
+def task_fail(message_id, error=""):
+    def fn(tasks):
+        task = tasks.get(str(message_id))
+        if not task:
+            # 允许直接登记失败 (worker 没先 start 就失败)
+            task = {"message_id": str(message_id), "description": "",
+                    "started_at": int(time.time()), "supplements": []}
+            tasks[str(message_id)] = task
+        task["status"] = "failed"
+        task["error"] = str(error)[:500]
+        task["progress"] = f"失败: {str(error)[:120]}"
+        task["finished_at"] = int(time.time())
+        task["updated_at"] = task["finished_at"]
+        return dict(task), True
     return _tasks_locked(fn)
+
+
+def failed_task_list():
+    def fn(tasks):
+        items = [t for t in tasks.values() if t.get("status") == "failed"]
+        items.sort(key=lambda t: t.get("finished_at", 0), reverse=True)
+        return items, False
+    try:
+        return _tasks_locked(fn)
+    except Exception:
+        return []
+
+
+def task_cancel(message_id=None):
+    """取消指定/最近一个进行中任务。只标任务, 绝不停服务/守护。"""
+    def fn(tasks):
+        if message_id:
+            task = tasks.get(str(message_id))
+        else:
+            active = [t for t in tasks.values()
+                      if t.get("status") == "active"]
+            active.sort(key=lambda t: t.get("started_at", 0))
+            task = active[-1] if active else None
+        if not task or task.get("status") != "active":
+            return None, False
+        task["status"] = "cancelled"
+        task["progress"] = "已被主人叫停"
+        task["finished_at"] = int(time.time())
+        task["updated_at"] = task["finished_at"]
+        return dict(task), True
+    return _tasks_locked(fn)
+
+
+def task_status(message_id):
+    def fn(tasks):
+        task = tasks.get(str(message_id))
+        return (dict(task) if task else None), False
+    return _tasks_locked(fn)
+
+
+def task_add_supplement(message_id, text, supplement_message_id=None):
+    """13: 补充折叠进进行中任务, 不另开任务。隐私内容不调用此函数。"""
+    def fn(tasks):
+        task = tasks.get(str(message_id))
+        if not task or task.get("status") != "active":
+            return None, False
+        sups = task.setdefault("supplements", [])
+        sups.append({"text": str(text)[:1000],
+                     "message_id": str(supplement_message_id)
+                     if supplement_message_id else None,
+                     "at": int(time.time()), "read": False})
+        task["updated_at"] = int(time.time())
+        return dict(task), True
+    return _tasks_locked(fn)
+
+
+def task_supplements(message_id, peek=False):
+    def fn(tasks):
+        task = tasks.get(str(message_id))
+        if not task:
+            return [], False
+        unread = [dict(x) for x in task.get("supplements") or []
+                  if not x.get("read")]
+        changed = False
+        if unread and not peek:
+            for x in task.get("supplements") or []:
+                x["read"] = True
+            changed = True
+        return unread, changed
+    return _tasks_locked(fn)
+
+
+def execute_task_retry(task_id):
+    """确认后重试失败任务: 标 active+retry_count, 写合成未处理
+    inbox 记录重新唤醒 worker; 原文含失败原因与防重复副作用提醒。"""
+    def fn(tasks):
+        task = tasks.get(str(task_id))
+        if not task or task.get("status") != "failed":
+            return None, False
+        task["status"] = "active"
+        task["retry_count"] = int(task.get("retry_count") or 0) + 1
+        task["progress"] = f"第 {task['retry_count']} 次重试已排队"
+        task["updated_at"] = int(time.time())
+        return dict(task), True
+    task = _tasks_locked(fn)
+    if not task:
+        return {"ok": False, "error": "失败任务不存在或状态已变"}
+    ctx = load_last_context() or {}
+    sups = "\n".join(f"- {x.get('text', '')}"
+                     for x in task.get("supplements") or [])
+    synth_id = f"retry-{task_id}-{int(time.time())}"
+    record = {
+        "message_id": synth_id,
+        "from_user_id": ctx.get("from_user_id") or owner_sender_id(),
+        "text": (f"[重试任务] 请重新处理之前失败的任务，不要另开无关任务。\n"
+                 f"原任务: {task.get('description', '')}\n"
+                 f"上次失败: {task.get('error', '')}\n"
+                 + (f"补充要求:\n{sups}\n" if sups else "")
+                 + "注意防重复副作用: 先核对上次已完成的部分，"
+                   "已发出的消息/已写入的数据不要重复执行。办完用 "
+                   f"task-done {task_id} 标记，失败用 task-fail {task_id}。"),
+        "context_token": ctx.get("context_token"),
+        "received_at": round(time.time(), 3),
+        "worker_command": "重试任务",
+        "retry_of": str(task_id),
+    }
+    _append_inbox_record(record)
+    return {"ok": True, "task": task, "synthetic_message_id": synth_id}
+
+
+def _quick_failed_tasks_text():
+    rows = failed_task_list()
+    if not rows:
+        return "主人，没有失败的任务。"
+    lines = [f"主人，失败的任务有 {len(rows)} 个："]
+    for n, t in enumerate(rows[:10], 1):
+        lines.append(f"{n}. {t.get('description') or t.get('message_id')}"
+                     f"\n   失败: {(t.get('error') or '')[:80]}")
+    lines.append("重试发 `重试 序号`，我会先确认，避免重复执行已做完的部分。")
+    return "\n\n".join(lines)
+
+
+def _quick_retry_ask(index):
+    rows = failed_task_list()
+    if not (1 <= index <= len(rows)):
+        return "主人，这个序号不在失败任务列表里，发 `重试任务` 看列表。"
+    t = rows[index - 1]
+    _confirm_set("task_retry", str(t.get("message_id")))
+    return (f"主人，确认重试这个任务吗？\n\n> {t.get('description', '')}"
+            f"\n\n上次失败: {(t.get('error') or '')[:120]}\n\n"
+            "回 `确认重试` 我就重新办（5 分钟内有效），"
+            "会先核对已完成部分防重复副作用。")
+
+
+def _quick_retry_confirm():
+    ref = _confirm_take("task_retry")
+    if not ref:
+        return "主人，没有待确认的重试（可能已过期），先发 `重试任务`。"
+    result = execute_task_retry(ref)
+    if result.get("ok"):
+        return "主人，已重新排队重试，办完或再失败我都会告诉你。"
+    return f"主人，重试没排上：{result.get('error')}。"
+
+
+def _quick_stop_text():
+    task = task_cancel()
+    if not task:
+        return "主人，现在没有进行中的长任务，不用停。桥接服务照常运行。"
+    return (f"主人，已叫停当前任务：{task.get('description', '')}。"
+            "桥接服务不受影响，还能继续发消息。")
 
 
 def task_done(message_id, result_text=""):
@@ -2824,6 +3515,9 @@ def collect_health(now=None, with_probe=False):
         "alerts": alert_summary(),
         "active_tasks": len(active),
         "unknown_senders": unknown_senders_summary(),
+        "dead_letter": dead_letter_summary(),
+        "whitelist_senders": len(allowed_senders()),
+        "failed_tasks": len(failed_task_list()),
         "agent_backlog": agent_backlog_info(now),
         "bind_welcome_failed_at": bind_welcome_failed_at,
         "context_token": ctx_info,
@@ -3568,7 +4262,7 @@ def api_base(c):
 
 # ---------- 绑定 ----------
 
-BIND_WELCOME_TEXT = ("主人，微信绑定成功啦，我是你的 Muse，"
+BIND_WELCOME_TEXT = ("主人，微信绑定成功啦，我是Muse（智能版），"
                      "以后在这里找我就行。发「帮助」看我能做什么。")
 
 
@@ -4006,7 +4700,8 @@ def sniff_ext(data, fallback):
     return fallback
 
 
-def fetch_bytes(url, timeout=60):
+def _fetch_bytes_whole(url, timeout=60):
+    """整包下载 (Range 不支持/续传失败时的回退路径)。"""
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     chunks, total = [], 0
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -4019,6 +4714,106 @@ def fetch_bytes(url, timeout=60):
                 raise ValueError("media too large")
             chunks.append(chunk)
     return b"".join(chunks)
+
+
+def fetch_bytes(url, timeout=60, part_path=None, max_attempts=3):
+    """7: Range 分段断点续传。数据落 .part 临时文件, offset 记录在
+    .part.json; 中断后带 Range: bytes=offset- 续传; 服务端忽略
+    Range (200) 则用该响应整包重写; 416/续传多次失败回退整包
+    下载。成功后删 .part 并返回 bytes (上限 MAX_MEDIA_BYTES)。"""
+    if part_path is None:
+        digest = hashlib.sha256(url.encode()).hexdigest()[:24]
+        part_dir = os.path.join(MEDIA_DIR, ".parts")
+        os.makedirs(part_dir, mode=0o700, exist_ok=True)
+        part_path = os.path.join(part_dir, digest + ".part")
+    meta_path = part_path + ".json"
+    url_hash = hashlib.sha256(url.encode()).hexdigest()
+    meta = load_json(meta_path) or {}
+    if meta.get("url_hash") != url_hash and os.path.exists(part_path):
+        os.remove(part_path)  # 不是同一资源的残片, 不能拼
+    offset = os.path.getsize(part_path) if os.path.exists(part_path) else 0
+    last_exc = None
+    for attempt in range(max_attempts):
+        headers = {"User-Agent": "Mozilla/5.0"}
+        if offset:
+            headers["Range"] = f"bytes={offset}-"
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", 200)
+                total = None
+                content_range = resp.headers.get("Content-Range") or ""
+                m = re.search(r"/(\d+)\s*$", content_range)
+                if m:
+                    total = int(m.group(1))
+                elif resp.headers.get("Content-Length"):
+                    # 200: 全长; 206 无 Content-Range 时 offset+剩余
+                    _cl = int(resp.headers["Content-Length"])
+                    total = offset + _cl if status == 206 else _cl
+                if offset and status == 200:
+                    offset = 0  # 服务端忽略 Range, 整包重写
+                mode = "ab" if offset else "wb"
+                with open(part_path, mode) as f:
+                    os.chmod(part_path, 0o600)
+                    while True:
+                        chunk = resp.read(1024 * 256)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        f.flush()
+                        offset += len(chunk)
+                        if offset > MAX_MEDIA_BYTES:
+                            raise ValueError("media too large")
+                        save_json(meta_path,
+                                  {"url_hash": url_hash, "offset": offset,
+                                   "total": total,
+                                   "updated_at": int(time.time())},
+                                  mode=0o600)
+                if total is not None and offset < total:
+                    last_exc = IOError(
+                        f"short read {offset}/{total}, resume")
+                    continue  # 带新 offset 续传
+                with open(part_path, "rb") as f:
+                    data = f.read()
+                for path in (part_path, meta_path):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                return data
+        except urllib.error.HTTPError as e:
+            last_exc = e
+            if e.code == 416 and offset:
+                # offset 已越界 (残片已完整或资源变了): 清残片整包回退
+                for path in (part_path, meta_path):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                break
+            if 400 <= e.code < 500:
+                break
+        except ValueError:
+            raise
+        except Exception as e:
+            last_exc = e
+            offset = os.path.getsize(part_path) \
+                if os.path.exists(part_path) else 0
+            log(f"media: range download interrupted attempt={attempt + 1} "
+                f"offset={offset} err={type(e).__name__}, will resume")
+    # 回退整包 (残片保留到整包成功才清, 失败下次还能续)
+    try:
+        data = _fetch_bytes_whole(url, timeout=timeout)
+    except Exception:
+        if last_exc:
+            raise last_exc
+        raise
+    for path in (part_path, meta_path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    return data
 
 
 def media_download_url(media, plain_url=None):
@@ -4545,6 +5340,10 @@ def cmd_poll():
         if time.time() - last_alert_check >= 60:
             last_alert_check = time.time()
             try:
+                dead_letter_sweep_backlog()
+            except Exception as e:
+                log(f"dead-letter: backlog sweep failed err={e}")
+            try:
                 evaluate_alerts()  # 积压/防抖告警, 状态机防刷屏
             except Exception as e:
                 log(f"alert: periodic evaluate failed err={e}")
@@ -4678,7 +5477,7 @@ def cmd_poll():
                 log(f"poll: duplicate replay skipped id={_mid}")
                 continue
             from_user = msg.get("from_user_id")
-            if allowed_user and from_user != allowed_user:
+            if from_user not in allowed_senders():
                 # 小件 1: 陌生人只登记不回复不进 inbox (合并计数,
                 # 不存正文); 批准只能主聊天确认后改白名单
                 try:
@@ -4873,6 +5672,25 @@ def cmd_poll():
                     len(entries),
                     "\n".join(f"{i}. {e.get('text', '')}"
                               for i, e in enumerate(entries, 1)))
+            # 13: 长任务进行中补充消息折叠进该任务, 不另开重复任务
+            _supp_prefixes = ("补充", "另外", "还有", "对了", "顺便", "再加")
+            if not privacy_on and extract_text(msg).strip().startswith(
+                    _supp_prefixes):
+                try:
+                    _active = task_list()
+                    if _active:
+                        _target = _active[-1]
+                        if task_add_supplement(
+                                _target["message_id"], extract_text(msg),
+                                record["message_id"]):
+                            record["supplement_to"] = str(
+                                _target["message_id"])
+                            record["text"] += (
+                                "\n[补充到进行中任务: "
+                                f"{_target.get('description', '')}，"
+                                "折叠处理不要另开任务]")
+                except Exception as e:
+                    log(f"poll: supplement fold failed err={e}")
             if privacy_on:
                 # 原文只进 0600 暂存供 worker 认领, inbox 写脱敏占位
                 record["privacy"] = True
@@ -5200,7 +6018,8 @@ def send_item(token, base, to_user, item, context_token, timeout=20,
 
 def send_text_with(token, base, to_user, text, context_token, source="send",
                    timeout=20, max_attempts=SEND_MAX_ATTEMPTS,
-                   cancel_typing=True, batch_ids=None):
+                   cancel_typing=True, batch_ids=None,
+                   idempotency_key=None):
     # 纯文本; 优化 12 按段落分段 (每段 ≤1200, 多段带序号), 每段各自走
     # send_item 的重试; 整体结果记一条发件记录 (优化 3)。
     # 优化 10: 正式回复发完取消"正在输入中"; 即时确认/媒体说明文字后面
@@ -5237,6 +6056,8 @@ def send_text_with(token, base, to_user, text, context_token, source="send",
                              source=source, text=chunk,
                              batch_ids=batch_ids,
                              idempotency_key=(
+                                 f"{idempotency_key}:chunk:{idx}"
+                                 if idempotency_key else
                                  f"batch:{batch_ids[0]}:chunk:{idx}:"
                                  f"{_text_hash(chunk)}"
                                  if batch_ids else None))
@@ -5247,6 +6068,10 @@ def send_text_with(token, base, to_user, text, context_token, source="send",
                           extra={"chunks_sent": idx, "chunks_total": len(chunks)})
             if notice and idx == 0:
                 restore_disconnect_notice(notice)
+            if source not in ("ack", "quick", "dead-letter-replay"):
+                dead_letter_add(kind="text", source=source,
+                                reason="send_failed", text=text,
+                                batch_ids=batch_ids, error=e)
             return {"ok": False, "error": str(e)[:300],
                     "attempts": total_attempts + max_attempts}
         total_attempts += resp.get("_attempts", 1)
@@ -5263,6 +6088,10 @@ def send_text_with(token, base, to_user, text, context_token, source="send",
                                  "server_message_ids": server_message_ids})
             if notice and idx == 0:
                 restore_disconnect_notice(notice)
+            if source not in ("ack", "quick", "dead-letter-replay"):
+                dead_letter_add(kind="text", source=source,
+                                reason="silent_drop", text=text,
+                                batch_ids=batch_ids, error=error)
             return {"ok": False, "silent_drop": True, "error": error,
                     "attempts": total_attempts,
                     "server_message_ids": server_message_ids}
@@ -5276,6 +6105,10 @@ def send_text_with(token, base, to_user, text, context_token, source="send",
                                  "server_message_ids": server_message_ids})
             if notice and idx == 0:
                 restore_disconnect_notice(notice)
+            if source not in ("ack", "quick", "dead-letter-replay"):
+                dead_letter_add(kind="text", source=source,
+                                reason="send_failed", text=text,
+                                batch_ids=batch_ids, error=error)
             return {"ok": False, "ret": resp.get("ret"),
                     "errcode": resp.get("errcode"),
                     "errmsg": resp.get("errmsg"), "attempts": total_attempts,
@@ -5296,7 +6129,9 @@ def send_text(text, context_token, batch_ids=None):
         record_outbox("text", False, text=text, context_token=context_token,
                       error="no credentials")
         return {"ok": False, "error": "no credentials"}
-    return send_text_with(c["bot_token"], api_base(c), c.get("ilink_user_id"),
+    return send_text_with(c["bot_token"], api_base(c),
+                          resolve_to_user(context_token,
+                                          c.get("ilink_user_id")),
                           text, context_token, batch_ids=batch_ids)
 
 
@@ -5619,11 +6454,11 @@ def _quick_save_minutes_text():
     extra = ""
     if load_pending_save():
         extra = "\n另外还有待存文件床的文件，再回一次『存』就传文件床。"
-    return f"主人，纪要已存到笔记目录：{os.path.basename(dst)}。{extra}"
+    return f"主人，纪要已存到草稿箱：{os.path.basename(dst)}。{extra}"
 
 
 def known_cloud_files():
-    """本地已知文件床直链汇总 (album)。Imgbed 连接器只有上传、
+    """本地已知文件床直链汇总 (album)。Filebed 连接器只有上传、
     无列目录接口, 云盘列表只能汇总本地记录, 不编造。"""
     files = {}
     for item in load_album():
@@ -5662,7 +6497,7 @@ def _quick_confirm_delete_text():
         return "主人，现在没有待确认删除的文件。先发『删文件 文件名』。"
     name, url = data["name"], data.get("url", "")
     save_json(DELETE_PENDING_FILE, {}, mode=0o600)
-    # Imgbed 连接器只有上传接口, 无删除接口 (CONNECTOR.md 已确认),
+    # Filebed 连接器只有上传接口, 无删除接口 (CONNECTOR.md 已确认),
     # 不能假装删掉; 如实说明直链仍有效。
     return (f"主人，文件床接口只支持上传、没有删除功能，"
             f"『{name}』我删不掉，直链目前仍有效：\n{url}\n\n"
@@ -6745,7 +7580,9 @@ QUICK_COMMANDS = ("状态", "任务", "额度", "帮助", "菜单", "自检",
                   "日程", "打卡", "习惯", "相册",
                   "隐私开", "隐私关",
                   "纪要开", "纪要关", "纪要取消", "确认删", "自选股",
-                  "找文件", "再发文件")
+                  "找文件", "再发文件",
+                  "死信", "确认重放", "重试任务", "确认重试",
+                  "/stop", "停下当前任务", "/queue", "队列")
 
 # 新第二梯队 5/6: 针对最近一批附件 (pending-save 登记) 的指令。
 # 有对应附件时不秒回、转 worker 处理 (见 handle_quick_command 与
@@ -6791,6 +7628,8 @@ _DELETE_FILE_RE = re.compile(r"^删文件\s+(\S.+)$", re.S)
 _WATCHLIST_RE = re.compile(r"^(加自选|删自选)\s+(\S.{0,30})$", re.S)
 _FIND_FILE_RE = re.compile(r"^找文件\s+(.+)$", re.S)
 _RESEND_FILE_RE = re.compile(r"^再发文件\s+(\d+)$")
+_DEAD_LETTER_REPLAY_RE = re.compile(r"^重放死信\s+(\d+)$")
+_TASK_RETRY_RE = re.compile(r"^重试\s+(\d+)$")
 
 # 第三轮第一梯队 29: 单位换算确定性计算, 桥接秒回。防误伤: 必须是
 # 「数字+单位」完全匹配 (如「10公里」), 「走了10公里」不触发。
@@ -6883,6 +7722,12 @@ def match_quick_command(msg):
     m = _RESEND_FILE_RE.match(text)
     if m:
         return f"再发文件 {m.group(1)}"
+    m = _DEAD_LETTER_REPLAY_RE.match(text)
+    if m:
+        return f"重放死信 {m.group(1)}"
+    m = _TASK_RETRY_RE.match(text)
+    if m:
+        return f"重试 {m.group(1)}"
     if _UNIT_RE.match(text):
         return "单位换算 " + text
     return None
@@ -7216,8 +8061,8 @@ HELP_CATEGORIES = [
         ("优化建议", "按使用习惯推荐新功能（约一分钟）"),
         ("帮助", "显示这个菜单"),
     ]),
-    ("文件", "存图床、转格式、找旧文件", [
-        ("存", "把刚发的文件/图片存图床拿直链"),
+    ("文件", "存文件床、转格式、找旧文件", [
+        ("存", "把刚发的文件/图片存文件床拿直链"),
         ("转文字", "提取刚发图片里的文字"),
         ("转 PDF", "把刚发的文件转成 PDF"),
         ("压缩", "压缩刚发的图片/文件"),
@@ -7227,7 +8072,7 @@ HELP_CATEGORIES = [
         ("再发文件 序号", "重发找到的文件，如 `再发文件 1`"),
     ]),
     ("提醒与记录", "待办、日程、打卡、搜记录", [
-        ("搜 关键词", "搜聊天记录，如 `搜 图床`"),
+        ("搜 关键词", "搜聊天记录，如 `搜 文件床`"),
         ("提醒我…", "记待办，如 `提醒我 明天交报告`"),
         ("待办", "看未完成提醒"),
         ("完成 序号", "标记完成（删用 `删提醒 序号`）"),
@@ -7260,10 +8105,10 @@ HELP_CATEGORIES = [
         ("邮件", "看未读邮件摘要（约一分钟）"),
         ("发邮件 …", "我写草稿，你确认后发送"),
     ]),
-    ("纪要与云盘", "会议纪要、图床文件", [
+    ("纪要与云盘", "会议纪要、文件床文件", [
         ("纪要开 / 关 / 取消", "会议纪要模式，逐条记、关时整理"),
-        ("云盘", "看图床已知文件和直链（约一分钟）"),
-        ("删文件 文件名", "删图床文件（先确认再处理）"),
+        ("云盘", "看文件床已知文件和直链（约一分钟）"),
+        ("删文件 文件名", "删文件床文件（先确认再处理）"),
     ]),
     ("代码与行情", "跑代码、查股票", [
         ("运行 代码", "跑 Python/JS 小片段，限时 10 秒"),
@@ -7278,6 +8123,10 @@ HELP_CATEGORIES = [
     ]),
     ("系统", "桥接本身", [
         ("状态", "看桥接健不健康"),
+        ("队列", "看排队/未处理/进行中（也可发 `/queue`）"),
+        ("/stop", "叫停当前长任务（不停桥接）"),
+        ("死信", "看发送失败积压，重放先确认"),
+        ("重试任务", "看失败任务，确认后重试"),
         ("自检", "检查并自动修复小问题"),
         ("控制台", "去 Muse App 空间看状态和流水"),
         ("帮助 分类", "只看一类指令，如 `帮助 文件`"),
@@ -7329,6 +8178,24 @@ def _quick_help_text(category=None):
 
 
 def quick_command_reply(command):
+    if command == "死信":
+        return _quick_dead_letter_text()
+    m = _DEAD_LETTER_REPLAY_RE.match(command)
+    if m:
+        return _quick_dead_letter_replay_ask(int(m.group(1)))
+    if command == "确认重放":
+        return _quick_dead_letter_replay_confirm()
+    if command == "重试任务":
+        return _quick_failed_tasks_text()
+    m = _TASK_RETRY_RE.match(command)
+    if m:
+        return _quick_retry_ask(int(m.group(1)))
+    if command == "确认重试":
+        return _quick_retry_confirm()
+    if command in ("/stop", "停下当前任务"):
+        return _quick_stop_text()
+    if command in ("/queue", "队列"):
+        return _quick_queue_text()
     if command == "状态":
         return _quick_status_text()
     if command == "自检":
@@ -7557,7 +8424,6 @@ TTS_SPEED = os.environ.get("BRIDGE_TTS_SPEED", "100")
 # 也自动降级。语音气泡不降级 (speak 发的是 mp3 文件, 长语音超阈值
 # 会变成直链, 能稳定送达)。
 LARGE_FILE_BYTES = 1024 * 1024
-# 可选文件床/文件床: 配置后大文件自动降级直链; 未配置则大文件走微信直发。
 # helper 约定: <helper> <文件> --folder public --expire forever, 输出 JSON 含 src/url。
 IMGBED_UPLOAD = os.path.expanduser(os.environ.get("BRIDGE_FILEBED_HELPER", ""))
 IMGBED_BASE_URL = os.environ.get("BRIDGE_FILEBED_BASE_URL", "").rstrip("/")
@@ -7802,7 +8668,7 @@ def send_media(context_token, path, kind=None, caption=None, transcript=None,
         return {"ok": False, "error": f"file not found: {path}"}
     token = c["bot_token"]
     base = api_base(c)
-    to_user = c.get("ilink_user_id")
+    to_user = resolve_to_user(context_token, c.get("ilink_user_id"))
     kind = kind or detect_media_kind(path)
     filebed_error = None
     if kind != "voice" and os.path.getsize(path) > LARGE_FILE_BYTES:
@@ -7898,6 +8764,9 @@ def send_media(context_token, path, kind=None, caption=None, transcript=None,
     attempts = resp.get("_attempts", 1)
     if resp.get("_silent_drop"):
         error = "silent_drop: ret=0 but no message_id (服务端静默丢弃)"
+        dead_letter_add(kind=kind, source=source, reason="silent_drop",
+                        text=record_text, path=path, error=error,
+                        replayable=False)
         record_outbox(kind, False, text=record_text, path=path,
                       size=rawsize, source=source,
                       context_token=context_token, attempts=attempts,
@@ -8036,6 +8905,7 @@ def cmd_speak(context_token, text):
     out_path = os.path.join(
         MEDIA_DIR, f"tts-{int(time.time() * 1000)}-{secrets.token_hex(3)}.mp3")
     try:
+        # 豆包/ClawBot 式: 音色库无原版, 选最接近的自然亲切年轻女声, 中音不拖 (2026-12-12 主人要求)
         tts_args = [TTS_BIN, "speak", "--language", "zh",
                     "--speed", TTS_SPEED]
         if TTS_VOICE:
@@ -8066,7 +8936,7 @@ def cmd_speak(context_token, text):
     return 0 if result.get("ok") else 1
 
 
-def _proactive_send_core(text, force=False):
+def _proactive_send_core(text, force=False, to_sender=None):
     """主动推送: 用存下的最新 context_token 发文本, 无需主人先发。
     仅重要事项克制使用 (绑定失效/长任务完成/任务失败等);
     夜间安静时段非紧急不推由调用方判断, --force 可越过安静检查。
@@ -8080,13 +8950,16 @@ def _proactive_send_core(text, force=False):
     if not force and is_quiet_now():
         return {"ok": False, "error": "quiet hours",
                 "hint": "夜间安静时段非紧急不推; 紧急加 --force"}
-    ctx = load_last_context()
+    if to_sender and str(to_sender) not in allowed_senders():
+        return {"ok": False, "error": "目标不在白名单, 拒绝主动推送"}
+    ctx = load_last_context(to_sender)
     if not ctx:
         return {"ok": False,
                 "error": "no saved context_token; "
                          "等主人先发一条微信消息后再推",
                 "hint": "发一句微信即可刷新, 不用重扫",
-                "context_token": context_token_age_info()}
+                "context_token": context_token_age_info(
+                    sender_id=to_sender)}
     c = creds()
     if not c or not c.get("bot_token"):
         return {"ok": False, "error": "no credentials"}
@@ -8123,7 +8996,8 @@ def _proactive_send_core(text, force=False):
                 log(f"proactive: mark stale failed err={e}")
     result["context_age_seconds"] = age
     result["token_age_seconds"] = age
-    result["context_token"] = context_token_age_info()
+    result["context_token"] = context_token_age_info(sender_id=to_sender)
+    result["to_sender_masked"] = _mask_sender_id(ctx["from_user_id"])
     if not result.get("ok"):
         result.setdefault(
             "hint", f"主动推送失败; 主人发一句微信即可刷新 "
@@ -8133,12 +9007,24 @@ def _proactive_send_core(text, force=False):
 
 def cmd_proactive_send(text):
     force = False
+    to_sender = None
     if isinstance(text, list):
         force = "--force" in text
-        text = " ".join(a for a in text if a != "--force") or "-"
+        rest = []
+        i = 0
+        while i < len(text):
+            if text[i] == "--to" and i + 1 < len(text):
+                to_sender = text[i + 1]; i += 2
+            elif text[i].startswith("--to="):
+                to_sender = text[i].split("=", 1)[1]; i += 1
+            elif text[i] == "--force":
+                i += 1
+            else:
+                rest.append(text[i]); i += 1
+        text = " ".join(rest) or "-"
     if text == "-":
         text = sys.stdin.read()
-    result = _proactive_send_core(text, force=force)
+    result = _proactive_send_core(text, force=force, to_sender=to_sender)
     print(json.dumps(result, ensure_ascii=False))
     return 0 if result.get("ok") else 1
 
@@ -8257,14 +9143,63 @@ def cmd_health():
 def cmd_task(action, args):
     """长任务登记 (优化 2): start/update/done/list。"""
     if action == "list":
-        print(json.dumps({"tasks": task_list(include_done="--all" in args)},
+        print(json.dumps({"tasks": task_list(include_done="--all" in args),
+                          "failed": failed_task_list()},
                          ensure_ascii=False))
         return 0
+    if action == "cancel" and not args:
+        task = task_cancel()
+        print(json.dumps({"ok": bool(task), "task": task,
+                          "note": "只取消任务, 不停服务"},
+                         ensure_ascii=False))
+        return 0 if task else 1
     if not args:
         print(json.dumps({"ok": False, "error": "missing message_id"},
                          ensure_ascii=False))
         return 1
-    message_id, rest = args[0], " ".join(args[1:]).strip()
+    message_id = args[0]
+    # task-update 可带 --percent N --stage S --notify
+    percent = stage = None
+    notify = "--notify" in args
+    rest_parts = []
+    i = 1
+    while i < len(args):
+        a = args[i]
+        if a == "--percent" and i + 1 < len(args):
+            percent = int(args[i + 1]); i += 2
+        elif a.startswith("--percent="):
+            percent = int(a.split("=", 1)[1]); i += 1
+        elif a == "--stage" and i + 1 < len(args):
+            stage = args[i + 1]; i += 2
+        elif a.startswith("--stage="):
+            stage = a.split("=", 1)[1]; i += 1
+        elif a == "--notify":
+            i += 1
+        else:
+            rest_parts.append(a); i += 1
+    rest = " ".join(rest_parts).strip()
+    if action == "status" or action == "check-cancel":
+        task = task_status(message_id)
+        cancelled = bool(task and task.get("status") == "cancelled")
+        print(json.dumps({"ok": bool(task), "task": task,
+                          "cancelled": cancelled}, ensure_ascii=False))
+        if not task:
+            return 1
+        return 3 if (action == "check-cancel" and cancelled) else 0
+    if action == "supplements":
+        rows = task_supplements(message_id, peek="--peek" in args)
+        print(json.dumps({"ok": True, "supplements": rows},
+                         ensure_ascii=False))
+        return 0
+    if action == "supplement":
+        task = task_add_supplement(message_id, rest)
+        print(json.dumps({"ok": bool(task), "task": task},
+                         ensure_ascii=False))
+        return 0 if task else 1
+    if action == "retry":
+        result = execute_task_retry(message_id)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result.get("ok") else 1
     if action == "start":
         if not rest:
             print(json.dumps({"ok": False, "error": "missing description"},
@@ -8272,7 +9207,12 @@ def cmd_task(action, args):
             return 1
         task = task_start(message_id, rest)
     elif action == "update":
-        task = task_update(message_id, rest or "处理中")
+        task = task_update(message_id, rest or "处理中",
+                           percent=percent, stage=stage, notify=notify)
+    elif action == "fail":
+        task = task_fail(message_id, rest or "未知失败")
+    elif action == "cancel":
+        task = task_cancel(message_id)
     elif action == "done":
         task = task_done(message_id, rest)
     else:
@@ -8614,7 +9554,17 @@ def claim_pending(settle_seconds=SETTLE_SECONDS, max_wait=SETTLE_MAX_WAIT,
         messages = [r for r in records
                     if str(r.get("message_id")) in claimed_set]
         _active_batch_set_ids(token, claimed)
+        try:
+            _active = task_list()
+        except Exception:
+            _active = []
         return {"claimed": claimed, "messages": messages,
+                "active_tasks": _active,
+                "supplements_unread": [
+                    {"task_message_id": t.get("message_id"),
+                     "text": x.get("text")}
+                    for t in _active for x in t.get("supplements") or []
+                    if not x.get("read")],
                 "waited_seconds": round(time.time() - started, 1),
                 "queued_wait_seconds": queued_wait,
                 "queue_bypass_long_task": bypassed,
@@ -8766,7 +9716,10 @@ def main():
         return cmd_claim(sys.argv[2:])
     if cmd == "claim-pending":
         return cmd_claim_pending(sys.argv[2:])
-    if cmd in ("task-start", "task-update", "task-done", "task-list"):
+    if cmd in ("task-start", "task-update", "task-done", "task-list",
+               "task-fail", "task-cancel", "task-status",
+               "task-check-cancel", "task-supplements",
+               "task-supplement", "task-retry"):
         return cmd_task(cmd[len("task-"):], sys.argv[2:])
     if cmd == "qr":
         return cmd_qr()
@@ -8845,6 +9798,31 @@ def main():
         return cmd_doctor(sys.argv[2:])
     if cmd == "file-index":
         return cmd_file_index(sys.argv[2:])
+    if cmd == "dead-letter":
+        print(json.dumps({"ok": True, "summary": dead_letter_summary(),
+                          "entries": [
+                              {k: e.get(k) for k in
+                               ("id", "kind", "source", "reason", "status",
+                                "created_at", "summary", "replayable",
+                                "error")}
+                              for e in dead_letter_list(status=None)]},
+                         ensure_ascii=False))
+        return 0
+    if cmd == "dead-letter-replay":
+        if "--confirmed" not in sys.argv[2:]:
+            print(json.dumps({"ok": False, "error":
+                              "重放须先经用户确认并带 --confirmed"},
+                             ensure_ascii=False))
+            return 1
+        idx = [a for a in sys.argv[2:] if a.isdigit()]
+        result = dead_letter_replay(index=int(idx[0]) if idx else None)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result.get("ok") else 1
+    if cmd in ("whitelist-add", "whitelist-remove", "whitelist-list"):
+        return cmd_whitelist(cmd[len("whitelist-"):], sys.argv[2:])
+    if cmd == "queue-status":
+        print(json.dumps(queue_status(), ensure_ascii=False))
+        return 0
     print(f"unknown command: {cmd}")
     return 1
 
