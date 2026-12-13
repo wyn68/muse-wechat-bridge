@@ -1,0 +1,22 @@
+# 运行时数据与凭据: 绝不进 git
+bridge/credentials.json
+bridge/last-context.json
+bridge/inbox.jsonl
+bridge/outbox.jsonl
+bridge/processed.log
+bridge/bridge.log
+bridge/*.json
+bridge/*.jsonl
+bridge/*.log
+bridge/*.lock
+bridge/claims/
+bridge/media/
+bridge/stickers/*
+!bridge/stickers/.gitkeep
+bridge/bind-qr.png
+bridge/__pycache__/
+bridge/vendor/
+bridge/venv/
+*.bak-*
+*.corrupt-*
+__pycache__/

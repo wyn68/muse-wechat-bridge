@@ -1,0 +1,13 @@
+{
+  "version": "1",
+  "id": "wechat-inbox",
+  "enabled": true,
+  "script_path": "~/hooks/scripts/wechat-inbox.sh",
+  "prompt": "<把同目录 hook-prompt.md 正文填到这里>",
+  "poll_interval_secs": 5,
+  "script_timeout_secs": 600,
+  "delivery": {
+    "surface": "main"
+  },
+  "presentation_locale": "zh-CN"
+}
