@@ -6854,8 +6854,8 @@ ACK_VARIANTS = {
               "来啦主人，刚听完"],
     "link": ["收到链接啦主人，正在看…", "链接来啦，我打开瞅瞅",
              "好嘞主人，正在看这个链接"],
-    "task": ["来啦主人，我看看", "好嘞，交给我", "收到收到，正在弄",
-             "嗯嗯主人，我这就去办", "好嘞，我查一下就来"],
+    "task": ["收到主人，马上去{matter}…", "好嘞主人，这就去{matter}",
+             "来啦，马上{matter}，稍等一下", "收到收到，正在{matter}…"],
     # 转格式/导出等明确指令: {target} 填目标格式, 立即确认再干活
     "convert": ["收到主人，正在转 {target}，稍等一下",
                 "好嘞，马上转 {target}，转好就发你",
@@ -6876,7 +6876,31 @@ ACK_TASK_PHRASES = (
     "处理一下", "弄一下", "搞一下", "改一下", "修一下", "检查一下",
     "看看能不能", "分析", "总结", "翻译", "润色", "导出", "做成",
     "改成", "换成", "压缩", "截图", "查资料", "研究一下",
+    # 2026-12-13 首响优化扩围: 需思考/查证的问题也先确认再答
+    "有什么区别", "哪个更好", "哪款好", "值不值得", "怎么选",
+    "有什么推荐", "推荐几个", "推荐一下", "对比", "比较一下",
+    "了解一下", "查一查", "找一找", "搜一搜", "给我查", "给我找",
+    "给我推荐", "给我整理", "给我写", "给我做", "安排一下",
+    "统计一下", "盘点一下", "起草", "拟一份", "拟个",
 )
+# 动词开头的任务指令 (查天气/找文件/推荐手机…): 动词后须带宾语,
+# 排除「写得不错/做人」等非指令搭配; 简单问答/闲聊不命中。
+ACK_TASK_START_RE = re.compile(
+    r"^(?:请|麻烦你?|帮我|给我|帮忙)?\s*"
+    r"(查|找|搜|做|写|整理|对比|比较|推荐|分析|总结|翻译|润色|生成|"
+    r"画|改|修|检查|处理|安排|订|看看|看一下|研究|计算|算一下|统计|"
+    r"列一下|盘点|准备|起草|拟|导出|压缩|截图|下载|安装|配置|部署)"
+    r"(?!得|人|事|梦|错|完|好|过|了|的|吗|呢|吧|啊|呀)"
+    r"\s*(.{2,})", re.S)
+# 快捷指令/闲聊短句: 永不发 ack (桥接秒回或直接答)
+ACK_NEVER_EXACT = {
+    "状态", "任务", "额度", "帮助", "菜单", "自检", "存",
+    "待办", "日程", "打卡", "习惯", "相册", "表情", "控制台", "死信",
+    "重试任务", "队列", "/queue", "/stop", "停下当前任务",
+    "在吗", "在不在", "你好", "hi",
+    "hello", "谢谢", "好的", "好", "嗯", "嗯嗯", "哦", "知道了",
+    "晚安", "早安", "早上好", "晚上好", "哈哈", "哈哈哈",
+}
 # 转格式指令 (短指令也确认, 如「转 word」): 目标格式映射
 ACK_CONVERT_RE = re.compile(
     r"(?:转|转换成|转成|导出成?|换成|改成)\s*"
@@ -6909,11 +6933,18 @@ def ack_category(record):
     纯附件一条合并确认 (收到+可选操作一行)。普通聊天不发。"""
     text = _ack_instruction_text(record)
     low = text.lower()
+    if text.strip().lower() in ACK_NEVER_EXACT:
+        return None
     if ACK_CONVERT_RE.search(text):
         return "convert"
     if any(p in low for p in ACK_EXTRACT_PHRASES):
         return "extract"
     if text and any(p in text for p in ACK_TASK_PHRASES):
+        return "task"
+    if text.strip() in ("博客", "评论", "邮件", "总结", "云盘",
+                        "优化建议", "最新额度"):
+        return "task"
+    if text and ACK_TASK_START_RE.match(text.strip()):
         return "task"
     item_types = record.get("item_types") or []
     for type_id, category in ((2, "image"), (4, "file"),
@@ -6927,13 +6958,25 @@ def ack_category(record):
     return None
 
 
-def pick_ack_text(category, to_user, summary=None, target=None):
+def ack_matter(text):
+    """从任务指令提取事项摘要填进确认文案 (如「查天气」)。
+    去掉请/帮我等前缀与句末语气词, 截断防过长; 提取不到回退「办」。"""
+    t = (text or "").strip().splitlines()[0].strip() if text else ""
+    t = re.sub(r"^(?:请|麻烦你?|帮我|给我|帮忙|能不能|可以)\s*", "", t)
+    t = re.sub(r"[。！？!?~～…]+$", "", t).strip()
+    if not t or len(t) > 24:
+        t = t[:24].rstrip() if t else "办"
+    return t or "办"
+
+
+def pick_ack_text(category, to_user, summary=None, target=None, matter=None):
     """从类别文案池随机选一句, 保证不与上一次发给该用户的相同。"""
     pool = ACK_VARIANTS[category]
     choices = [t for t in pool if t != _last_ack_text.get(to_user)] or pool
     text = random.choice(choices)
     _last_ack_text[to_user] = text
-    return text.format(summary=summary or "", target=target or "")
+    return text.format(summary=summary or "", target=target or "",
+                       matter=matter or "办")
 
 
 def maybe_send_ack(token, base, to_user, record):
@@ -6956,7 +6999,9 @@ def maybe_send_ack(token, base, to_user, record):
         # 指令优先: 直接确认正在执行, 不叠加进度/存文件床话术
         m = ACK_CONVERT_RE.search(_ack_instruction_text(record))
         target = ACK_CONVERT_TARGETS.get(m.group(1).lower()) if m else None
-        ack_text = pick_ack_text(category, to_user, target=target)
+        ack_text = pick_ack_text(
+            category, to_user, target=target,
+            matter=ack_matter(_ack_instruction_text(record)))
     elif summary:
         ack_text = pick_ack_text("progress", to_user, summary=summary)
     elif category:
@@ -9588,6 +9633,19 @@ def claim_pending(settle_seconds=SETTLE_SECONDS, max_wait=SETTLE_MAX_WAIT,
         claimed_set = set(claimed)
         messages = [r for r in records
                     if str(r.get("message_id")) in claimed_set]
+        # 首响优化: 认领成功立即刷新「正在输入中」, worker 冷启动+
+        # 思考期间主人能看到在处理; 失败只记日志不影响认领。
+        if messages:
+            try:
+                _c = creds()
+                _last = messages[-1]
+                if _c and _c.get("bot_token"):
+                    send_typing(_c["bot_token"], api_base(_c),
+                                _last.get("from_user_id")
+                                or _c.get("ilink_user_id"),
+                                _last.get("context_token"), 1)
+            except Exception as e:
+                log(f"claim: typing refresh failed err={e}")
         _active_batch_set_ids(token, claimed)
         try:
             _active = task_list()
