@@ -1,0 +1,19 @@
+[Unit]
+Description=WeChat ClawBot (iLink) bridge poller for Muse
+After=network.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+# 部署时把 <BRIDGE_DIR> 换成实际目录 (默认 ~/workspace/muse-wechat-bridge 的绝对路径)
+WorkingDirectory=<BRIDGE_DIR>
+ExecStart=/usr/bin/python3 <BRIDGE_DIR>/bridge.py poll
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+KillMode=control-group
+# 如环境需要代理才能出网, 按实际环境加 Environment=https_proxy=... (Muse 环境通常自带)
+
+[Install]
+WantedBy=default.target

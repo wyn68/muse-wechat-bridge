@@ -1554,6 +1554,19 @@ def delivery_stats(now=None):
     return counts
 
 
+def delivery_anomaly(dstats, no_echo_total=None):
+    """投递异常判定 (2026-12-13 校准): iLink 实测从不回送机器人
+    自己的消息 (confirmed 恒 0、每条都 no_echo, 但主人实际都收到),
+    无回声本身不构成漏回证据, 堆到多少条都不报。只有回声机制被
+    证实工作过 (confirmed>=1) 却多条无回声, 或静默丢弃 >=3,
+    才算异常。no_echo_total 可含 pending_overdue。"""
+    if no_echo_total is None:
+        no_echo_total = dstats.get("no_echo_24h") or 0
+    return (dstats.get("silent_drop_24h") or 0) >= 3 or (
+        no_echo_total >= 5
+        and (dstats.get("confirmed_24h") or 0) >= 1)
+
+
 def is_context_token_failure(result):
     """context_token 失效的明确失败签名 (借鉴 muse-vx-ilink 实测):
     ret/errcode=-2, 或 errmsg 含 prepare failed / context_token 相关
@@ -1975,10 +1988,7 @@ def _alert_conditions(health, now):
             + ", ".join(p["file"] for p in corrupt)
             + " (自检会隔离保留现场)")
     d = health.get("delivery") or {}
-    if (d.get("silent_drop_24h") or 0) >= 3 or (
-            (d.get("no_echo_24h") or 0) >= 5
-            and (d.get("confirmed_24h") or 0) >= 1) \
-            or (d.get("no_echo_24h") or 0) >= 20:
+    if delivery_anomaly(d):
         conds["delivery_anomaly"] = (
             f"近 24 小时静默丢弃 {d.get('silent_drop_24h', 0)} 次、"
             f"投递无回声 {d.get('no_echo_24h', 0)} 次, 可能有漏回")
@@ -3445,12 +3455,10 @@ def collect_health(now=None, with_probe=False):
     if delivery["silent_drop_24h"] >= 3:
         flag(1, f"近 24 小时静默丢弃 {delivery['silent_drop_24h']} 次"
                 " (服务端假装成功实际吞掉)")
-    # 无回声告警校准: 实测主动推送未收到回声, 服务端可能不回送
-    # 机器人消息; 只有回声机制被证实工作 (有 confirmed) 却多条
-    # 无回声, 或无回声堆积到 20 条, 才降级, 防正常发送误报
+    # 无回声告警校准见 delivery_anomaly: 服务端不回送机器人消息时
+    # 无回声不构成漏回证据, 不降级
     no_echo_total = delivery["no_echo_24h"] + delivery["pending_overdue"]
-    if (no_echo_total >= 5 and delivery["confirmed_24h"] >= 1) \
-            or no_echo_total >= 20:
+    if no_echo_total >= 5 and delivery["confirmed_24h"] >= 1:
         flag(1, f"近 24 小时投递无回声 {no_echo_total} 次"
                 f" (已确认 {delivery['confirmed_24h']} 次), 可能有漏回")
     attempts = [e["attempts"] for e in sent_24h
@@ -3794,6 +3802,10 @@ def self_check(dry_run=False, now=None, restart_service=True):
     text_counts = {}
     for entry in recent_out:
         text = (entry.get("text") or "").strip()
+        # 快捷指令/即时确认是模板回复: 主人连发两次「帮助」就会
+        # 收到两份相同菜单, 属正常, 不算重复发送 bug (2026-12-13)
+        if entry.get("source") in ("quick", "ack", "save-hint"):
+            continue
         if entry.get("ok") and text and text != "[隐私模式回复]":
             text_counts[text] = text_counts.get(text, 0) + 1
     dup_extra = sum(c - 1 for c in text_counts.values() if c > 1)
@@ -3812,10 +3824,7 @@ def self_check(dry_run=False, now=None, restart_service=True):
     # (重发可能重复); 守护据此在主聊天提醒, worker 如实告知主人。
     delivery_sweep(now)
     dstats = delivery_stats(now)
-    if dstats["silent_drop_24h"] >= 3 or (
-            dstats["no_echo_24h"] >= 5
-            and dstats["confirmed_24h"] >= 1) \
-            or dstats["no_echo_24h"] >= 20:
+    if delivery_anomaly(dstats):
         add_issue("delivery_anomaly",
                   f"近 24 小时静默丢弃 {dstats['silent_drop_24h']} 次、"
                   f"投递无回声 {dstats['no_echo_24h']} 次, "
@@ -5303,6 +5312,7 @@ def cmd_poll():
     # 额度缓存: 每个整点自动查最新额度写入 quota-cache.json;
     # 启动时若本整点还没刷新过 (缓存早于本整点) 立刻补刷一次
     quota_hourly_state = {}
+    reminder_push_state = {}  # 到期主动提醒的失败重试节流 (id -> 上次尝试)
     try:
         maybe_refresh_quota_hourly(quota_hourly_state)
     except Exception as e:
@@ -5336,6 +5346,13 @@ def cmd_poll():
             maybe_refresh_quota_hourly(quota_hourly_state)
         except Exception as e:
             log(f"quota: hourly refresh failed err={e}")
+        # 待办/日程到期主动推送 (2026-12-13 修: 此前只靠下次回复
+        # 顺带提醒, 到点提醒会拖到主人发消息才带出; 长轮询每轮
+        # 检查一次, 到点后一分钟内主动发微信)
+        try:
+            maybe_push_due_reminders(reminder_push_state)
+        except Exception as e:
+            log(f"reminder: due push failed err={e}")
         update_health_state(fail_streak=fail_streak)
         if time.time() - last_alert_check >= 60:
             last_alert_check = time.time()
@@ -7138,6 +7155,40 @@ def remind_mark_notified(reminder_id):
         return False, False
 
     return _reminders_locked(fn)
+
+
+def maybe_push_due_reminders(state, now=None, send_fn=None):
+    """到期未提醒的待办/日程主动推送到微信 (poll 每轮调用)。
+
+    成功才标记 notified (与 worker 回复前 precheck 共用同一标记,
+    推过的不再在回复里重复带); 失败不标记, 同一条 5 分钟内
+    不重试防刷屏, 下轮再试。主人自己定的提醒时间, 夜间安静
+    时段也照推 (force 越过安静检查)。返回本次推送结果列表。
+    """
+    now_ts = now or time.time()
+    send = send_fn or (lambda text: _proactive_send_core(text, force=True))
+    results = []
+    for item in remind_due_list(now=now_ts):
+        rid = item.get("id")
+        if now_ts - state.get(rid, 0) < 300:
+            continue
+        state[rid] = now_ts
+        due_text = _fmt_due(item.get("due_at"))
+        if _item_type(item) == "schedule":
+            text = f"主人，日程到点了：{item.get('text', '')}（原定 {due_text}）"
+        else:
+            text = f"主人，提醒一下：{item.get('text', '')}（原定 {due_text}）"
+        result = send(text) or {}
+        ok = bool(result.get("ok")) and not result.get("silent_drop")
+        if ok:
+            remind_mark_notified(rid)
+            state.pop(rid, None)
+            log(f"reminder: pushed due id={rid} type={_item_type(item)}")
+        else:
+            log(f"reminder: push failed id={rid} "
+                f"err={result.get('error') or result.get('errmsg')}")
+        results.append({"id": rid, "ok": ok})
+    return results
 
 
 def _reminder_public(item, index=None):
