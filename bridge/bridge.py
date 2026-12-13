@@ -867,9 +867,10 @@ def _quick_find_file_text(keyword):
             except Exception:
                 stamp = ""
         direction = "你发的" if item.get("direction") == "in" else "我发的"
-        lines.append(f"{n}. {item.get('name')}（{direction}，"
-                     f"{stamp}{_fmt_file_size(item.get('size'))}）")
-    lines.append("回『再发文件 序号』我就重发，比如『再发文件 1』。")
+        lines.append(f"{n}. {item.get('name')}\n"
+                     f"   {direction} · {stamp}"
+                     f"{_fmt_file_size(item.get('size'))}")
+    lines.append("回 `再发文件 序号` 我就重发，比如 `再发文件 1`。")
     return "\n\n".join(lines)
 
 
@@ -4971,6 +4972,12 @@ def _split_long_block(block, limit):
         pieces.append(cur)
     if is_fence:
         pieces = [f"{fence_open}\n{p}\n```" for p in pieces]
+    elif len(lines) >= 3 and lines[0].lstrip().startswith("|") \
+            and set(lines[1].replace("|", "").strip()) <= set("-: "):
+        # 表格被切开时每段重复表头, 不然下半截看不懂列名
+        header = lines[0] + "\n" + lines[1]
+        pieces = [p if p.startswith(header) else header + "\n" + p
+                  for p in pieces]
     return pieces
 
 
@@ -4987,8 +4994,17 @@ def split_text_chunks(text, soft_limit=CHUNK_SOFT_LIMIT):
             else _split_long_block(block, limit)
         for piece in pieces:
             if cur and len(cur) + 2 + len(piece) > limit:
-                chunks.append(cur)
-                cur = piece
+                # 分段优先落在分组边界: 末尾若是孤零零的分组标题行,
+                # 把它挪到下一段开头, 不让标题和内容分家
+                head, sep, tail = cur.rpartition("\n\n")
+                if sep and len(tail) <= 24 and \
+                        tail.rstrip().endswith(("：", "】")) and \
+                        len(tail) + 2 + len(piece) <= limit:
+                    chunks.append(head)
+                    cur = tail + "\n\n" + piece
+                else:
+                    chunks.append(cur)
+                    cur = piece
             else:
                 cur = f"{cur}\n\n{piece}" if cur else piece
     if cur:
@@ -5670,8 +5686,8 @@ def _quick_watchlist_text():
                 "如『加自选 600519』；发『股票 代码』查行情。")
     lines = [f"主人，自选股共 {len(items)} 只："]
     for i, code in enumerate(items, 1):
-        lines.append(f"{i}. {code}")
-    lines.append("发『股票 代码』查某只行情，晨报会带自选涨跌。")
+        lines.append(f"{i}. `{code}`")
+    lines.append("发 `股票 代码` 查某只行情，晨报会带自选涨跌。")
     return "\n\n".join(lines)
 
 
@@ -6285,12 +6301,13 @@ def _quick_reminders_text():
     items = pending_reminders(item_type="reminder")
     if not items:
         return "主人，目前没有待办提醒。"
-    lines = [f"主人，未完成待办有 {len(items)} 条："]
+    lines = [f"主人，未完成待办 {len(items)} 条：", "",
+             "| # | 时间 | 内容 |", "| --- | --- | --- |"]
     for n, item in enumerate(items, 1):
-        lines.append(f"{n}. {_fmt_due(item.get('due_at'))} "
-                     f"{item.get('text', '')}")
-    lines.append("办完了发『完成 序号』，不要了发『删提醒 序号』。")
-    return "\n\n".join(lines)
+        text = str(item.get("text", "")).replace("|", "｜")
+        lines.append(f"| {n} | {_fmt_due(item.get('due_at'))} | {text} |")
+    lines += ["", "办完了发 `完成 序号`，不要了发 `删提醒 序号`。"]
+    return "\n".join(lines)
 
 
 def _quick_reminder_done_text(index, delete=False):
@@ -6341,13 +6358,13 @@ def _quick_schedules_text():
     items = pending_schedules()
     if not items:
         return "主人，目前没有日程安排。"
-    lines = [f"主人，接下来有 {len(items)} 个日程："]
+    lines = [f"主人，接下来 {len(items)} 个日程：", "",
+             "| # | 时间 | 内容 |", "| --- | --- | --- |"]
     for n, item in enumerate(items, 1):
-        lines.append(f"{n}. {_fmt_due(item.get('due_at'))} "
-                     f"{item.get('text', '')}")
-    lines.append("要取消发『取消日程 序号』，新加日程发"
-                 "『日程 明天下午3点开会』这样的。")
-    return "\n\n".join(lines)
+        text = str(item.get("text", "")).replace("|", "｜")
+        lines.append(f"| {n} | {_fmt_due(item.get('due_at'))} | {text} |")
+    lines += ["", "取消发 `取消日程 序号`；新加发 `日程 明天下午3点开会`。"]
+    return "\n".join(lines)
 
 
 def _quick_schedule_cancel_text(index):
@@ -6481,12 +6498,15 @@ def _quick_habits_text():
     if not summary:
         return ("主人，还没有记录习惯。发『打卡 跑步』这样的"
                 "就能开始打卡。")
-    lines = ["主人，你的习惯打卡："]
-    for n, h in enumerate(summary, 1):
-        today_text = "今天已打卡" if h["checked_today"] else "今天还没打卡"
-        lines.append(f"{n}. {h['name']}：连续 {h['streak']} 天，"
-                     f"累计 {h['total']} 天，{today_text}")
-    return "\n\n".join(lines)
+    lines = ["主人，你的习惯打卡：", "",
+             "| 习惯 | 连续 | 累计 | 今天 |",
+             "| --- | --- | --- | --- |"]
+    for h in summary:
+        today_text = "已打卡" if h["checked_today"] else "还没打"
+        name = str(h["name"]).replace("|", "｜")
+        lines.append(f"| {name} | {h['streak']} 天 | "
+                     f"{h['total']} 天 | {today_text} |")
+    return "\n".join(lines)
 
 
 def _quick_habit_usage_text():
@@ -6689,8 +6709,8 @@ def _quick_search_text(keyword):
             stamp = f"{dt.month}月{dt.day}日 {dt:%H:%M}"
         else:
             stamp = "时间不明"
-        lines.append(f"{n}. {stamp} {hit['direction']}："
-                     f"{_search_snippet(hit['text'])}")
+        lines.append(f"{n}. {stamp} · {hit['direction']}发的\n"
+                     f"> {_search_snippet(hit['text'])}")
     return "\n\n".join(lines)
 
 
@@ -6699,6 +6719,22 @@ def _quick_search_text(keyword):
 # 命中后仍写 inbox 留流水 (记忆整理要看), 但先写 processed.log 再写
 # inbox: hook 和 claim-pending 都以 processed.log 为准, 这样 worker
 # 永远不会把指令再认领一遍重复回复。非指令消息流程完全不变。
+
+# 帮助分类子菜单: 「帮助 文件」只看一类, 总览只放常用精选+分类入口,
+# 不再一口气发 50 条。只认已知分类名, 「帮助 我写…」是正常聊天不触发。
+HELP_CATEGORY_ALIASES = {
+    "常用": "常用", "文件": "文件", "提醒": "提醒与记录",
+    "记录": "提醒与记录", "提醒与记录": "提醒与记录",
+    "小工具": "小工具", "工具": "小工具", "设置": "设置",
+    "娱乐": "娱乐", "博客": "博客与邮件", "邮件": "博客与邮件",
+    "博客与邮件": "博客与邮件", "纪要": "纪要与云盘",
+    "云盘": "纪要与云盘", "纪要与云盘": "纪要与云盘",
+    "代码": "代码与行情", "行情": "代码与行情",
+    "代码与行情": "代码与行情", "识别": "识别与总结",
+    "总结": "识别与总结", "识别与总结": "识别与总结",
+    "系统": "系统",
+}
+_HELP_CATEGORY_RE = re.compile(r"^(?:帮助|菜单)\s+(\S+)$")
 
 QUICK_COMMANDS = ("状态", "任务", "额度", "帮助", "菜单", "自检",
                   "存", "语音开", "语音关", "控制台", "待办",
@@ -6818,6 +6854,9 @@ def match_quick_command(msg):
     text = extract_text(msg).strip()
     if text in QUICK_COMMANDS:
         return text
+    m = _HELP_CATEGORY_RE.match(text)
+    if m and m.group(1) in HELP_CATEGORY_ALIASES:
+        return "帮助 " + HELP_CATEGORY_ALIASES[m.group(1)]
     if text in ("搜", "搜索"):
         return "搜"
     m = _SEARCH_RE.match(text)
@@ -6853,24 +6892,27 @@ def _quick_status_text():
     health = collect_health()
     status_cn = {"healthy": "正常", "degraded": "有点小问题",
                  "down": "异常"}.get(health["status"], health["status"])
-    lines = [f"主人，桥接状态：{status_cn}"]
-    lines.append("绑定：已失效，需要重新扫码" if health["token_stale"]
-                 else "绑定：正常" if health["bound"] else "绑定：未绑定")
+    rows = [("桥接", status_cn),
+            ("绑定", "已失效，需重新扫码" if health["token_stale"]
+             else "正常" if health["bound"] else "未绑定")]
     heartbeat_age = health["poll"]["heartbeat_age_seconds"]
     if heartbeat_age is not None:
-        lines.append(f"心跳：{heartbeat_age} 秒前")
-    lines.append(f"待处理消息：{health['inbox']['unprocessed']} 条")
-    lines.append(f"进行中任务：{health['active_tasks']} 个")
+        rows.append(("心跳", f"{heartbeat_age} 秒前"))
+    rows.append(("待处理消息", f"{health['inbox']['unprocessed']} 条"))
+    rows.append(("进行中任务", f"{health['active_tasks']} 个"))
     rate = health["outbox"]["success_rate_24h"]
     if rate is not None:
-        lines.append(f"近 24 小时发送成功率：{rate:.0%}"
-                     f"（{health['outbox']['sent_ok_24h']}/"
-                     f"{health['outbox']['sent_24h']}）")
+        rows.append(("近24h发送成功率",
+                     f"{rate:.0%}（{health['outbox']['sent_ok_24h']}/"
+                     f"{health['outbox']['sent_24h']}）"))
     media_bytes = (health.get("media") or {}).get("bytes")
     if media_bytes:
-        lines.append(f"附件占用：{media_bytes / 1024 / 1024:.1f} MB")
+        rows.append(("附件占用", f"{media_bytes / 1024 / 1024:.1f} MB"))
+    lines = ["主人，桥接状态：", "",
+             "| 项目 | 状态 |", "| --- | --- |"]
+    lines += [f"| {k} | {v} |" for k, v in rows]
     for reason in health["reasons"]:
-        lines.append(f"注意：{reason}")
+        lines += ["", f"> 注意：{reason}"]
     return "\n".join(lines)
 
 
@@ -6901,13 +6943,13 @@ def _quick_tasks_text():
         minutes = max(0, int((time.time()
                               - task.get("started_at", time.time())) // 60))
         elapsed = f"已进行约{minutes}分钟" if minutes else "刚开始"
-        lines.append(f"- {task.get('description', '')}"
-                     f"（{task.get('progress', '')}，{elapsed}）")
+        lines.append(f"{len(lines)}. {task.get('description', '')}\n"
+                     f"   {task.get('progress', '')} · {elapsed}")
     return "\n\n".join(lines)
 
 
 QUOTA_LATEST_HINT = ("缓存每个整点自动刷新；想立刻看最新数字，"
-                     "发『最新额度』，我查完回你（约一两分钟）。")
+                     "发 `最新额度`，我查完回你（约一两分钟）。")
 
 
 def _parse_subscription_status(output):
@@ -7031,7 +7073,7 @@ def _quick_quota_text():
         if not text:
             raise ValueError("empty quota cache text")
         stamp = f"{updated.month}月{updated.day}日 {updated:%H:%M}"
-        return (f"主人，额度（截至 {stamp}）：{text}\n"
+        return (f"主人，额度（截至 {stamp}）：\n\n> {text}\n\n"
                 f"{QUOTA_LATEST_HINT}")
     except Exception:
         return ("主人，微信这边看不到具体的额度数字，我没法给你报准数。"
@@ -7077,13 +7119,13 @@ def _quick_save_text():
     lines = []
     if done:
         lines.append("主人，存好啦，直链在这：")
-        for name, url in done:
-            lines.append(f"{name}\n{url}")
+        for n, (name, url) in enumerate(done, 1):
+            lines.append(f"{n}. {name}\n{url}")
     if failed:
-        lines.append("这几个没存成，回『存』可以重试：")
-        for f, err in failed:
-            lines.append(f"{f.get('name', '')}（{err}）")
-    return "\n".join(lines)
+        lines.append("这几个没存成，回 `存` 可以重试：")
+        for n, (f, err) in enumerate(failed, 1):
+            lines.append(f"{n}. {f.get('name', '')}（{err}）")
+    return "\n\n".join(lines)
 
 
 def _quick_voice_text(command):
@@ -7157,6 +7199,133 @@ def _quick_privacy_text(command):
                 "发『隐私关』恢复。")
     return ("隐私模式已关，恢复正常记录。"
             "刚才隐私时段的对话没有进流水和记忆。")
+
+
+
+# 帮助菜单数据: (分类, 一句话说明, [(指令, 作用), ...])。
+# 总览只放常用精选 + 分类入口; 「帮助 <分类>」看该类全部。
+HELP_CATEGORIES = [
+    ("常用", "日常最常发的", [
+        ("状态", "看桥接健不健康"),
+        ("任务", "看进行中的长任务进度"),
+        ("额度", "秒回缓存的额度数字"),
+        ("最新额度", "查最新额度（约一两分钟）"),
+        ("控制台", "去 Muse App 空间看状态和流水"),
+        ("表情", "发张表情图"),
+        ("自检", "检查健康并自动修复小问题"),
+        ("优化建议", "按使用习惯推荐新功能（约一分钟）"),
+        ("帮助", "显示这个菜单"),
+    ]),
+    ("文件", "存图床、转格式、找旧文件", [
+        ("存", "把刚发的文件/图片存图床拿直链"),
+        ("转文字", "提取刚发图片里的文字"),
+        ("转 PDF", "把刚发的文件转成 PDF"),
+        ("压缩", "压缩刚发的图片/文件"),
+        ("存草稿 内容", "把灵感存进草稿箱"),
+        ("相册", "看最近发过的图片"),
+        ("找文件 关键词", "找发过的文件，如 `找文件 报告`"),
+        ("再发文件 序号", "重发找到的文件，如 `再发文件 1`"),
+    ]),
+    ("提醒与记录", "待办、日程、打卡、搜记录", [
+        ("搜 关键词", "搜聊天记录，如 `搜 图床`"),
+        ("提醒我…", "记待办，如 `提醒我 明天交报告`"),
+        ("待办", "看未完成提醒"),
+        ("完成 序号", "标记完成（删用 `删提醒 序号`）"),
+        ("日程 内容", "加日程，如 `日程 明天下午3点开会`"),
+        ("日程", "看未来日程"),
+        ("取消日程 序号", "取消日程"),
+        ("打卡 习惯", "今日打卡，如 `打卡 跑步`"),
+        ("习惯", "看连续/累计天数"),
+    ]),
+    ("小工具", "润色、翻译、天气、换算", [
+        ("润色 内容", "把一句话改得更得体"),
+        ("翻译 内容", "中英互译"),
+        ("天气 城市", "查今日天气（约一分钟）"),
+        ("汇率 币种", "查汇率，如 `汇率 美元`、`100美元`"),
+        ("10公里", "单位换算秒回，如 `100华氏度`"),
+    ]),
+    ("设置", "语音、风格、安静、隐私", [
+        ("语音开 / 语音关", "开关语音回复"),
+        ("简洁模式", "只回结论要点（另有详细/正常模式）"),
+        ("安静模式开 / 关", "夜间暂停语音、回复更简短"),
+        ("隐私开 / 隐私关", "开启后对话不进流水和记忆"),
+    ]),
+    ("娱乐", "游戏和故事", [
+        ("玩游戏", "成语接龙/猜数字/脑筋急转弯"),
+        ("讲故事", "睡前短故事，可加主题"),
+    ]),
+    ("博客与邮件", "只读查看、发邮件先确认", [
+        ("博客", "看最新文章和阅读数（约一分钟）"),
+        ("评论", "看最新文章评论情况（约一分钟）"),
+        ("邮件", "看未读邮件摘要（约一分钟）"),
+        ("发邮件 …", "我写草稿，你确认后发送"),
+    ]),
+    ("纪要与云盘", "会议纪要、图床文件", [
+        ("纪要开 / 关 / 取消", "会议纪要模式，逐条记、关时整理"),
+        ("云盘", "看图床已知文件和直链（约一分钟）"),
+        ("删文件 文件名", "删图床文件（先确认再处理）"),
+    ]),
+    ("代码与行情", "跑代码、查股票", [
+        ("运行 代码", "跑 Python/JS 小片段，限时 10 秒"),
+        ("股票 代码或名称", "查行情（约一分钟）"),
+        ("加自选 代码", "管理自选股（删用 `删自选 代码`）"),
+        ("自选股", "看自选列表"),
+    ]),
+    ("识别与总结", "截图、总结、二维码", [
+        ("截图 链接", "打开网页截图发回"),
+        ("总结", "提炼最近一小时对话要点"),
+        ("发二维码/名片图", "自动解码或整理联系人信息"),
+    ]),
+    ("系统", "桥接本身", [
+        ("状态", "看桥接健不健康"),
+        ("自检", "检查并自动修复小问题"),
+        ("控制台", "去 Muse App 空间看状态和流水"),
+        ("帮助 分类", "只看一类指令，如 `帮助 文件`"),
+    ]),
+]
+
+HELP_FEATURED = [
+    ("状态", "桥接健不健康"),
+    ("额度", "本周额度用了多少"),
+    ("待办", "未完成提醒"),
+    ("日程", "接下来的安排"),
+    ("天气", "今日天气"),
+    ("找文件 关键词", "找回发过的文件"),
+    ("搜 关键词", "搜聊天记录"),
+    ("提醒我…", "记一条待办"),
+    ("表情", "发张表情图"),
+    ("帮助 分类", "看某一类全部指令"),
+]
+
+
+def _help_table(rows):
+    lines = ["| 指令 | 作用 |", "| --- | --- |"]
+    for cmd, desc in rows:
+        lines.append(f"| `{cmd}` | {desc} |")
+    return lines
+
+
+def _quick_help_text(category=None):
+    """帮助总览: 常用精选一屏看完 + 分类入口; 带分类只看一类。"""
+    if category:
+        for name, blurb, rows in HELP_CATEGORIES:
+            if name == category:
+                lines = [f"主人，【{name}】{blurb}：", ""]
+                lines += _help_table(rows)
+                lines += ["", "看其他分类发 `帮助 分类名`，"
+                          "回总览发 `帮助`。"]
+                return "\n".join(lines)
+    lines = ["主人，常用指令先看这些，够日常用了：", ""]
+    lines += _help_table(HELP_FEATURED)
+    lines += ["", "> 其他事情直接正常发消息就行，不用记指令。",
+              "", "想看全部，按分类发："]
+    for name, blurb, _rows in HELP_CATEGORIES:
+        if name == "常用":
+            continue
+        lines.append(f"- `帮助 {name}` — {blurb}")
+    lines += ["", "重要事项我会直接发微信提醒你，"
+              "不用等你先发消息。"]
+    return "\n".join(lines)
 
 
 def quick_command_reply(command):
@@ -7249,70 +7418,11 @@ def quick_command_reply(command):
     m = _WATCHLIST_RE.match(command)
     if m:
         return _quick_watchlist_change_text(m.group(1), m.group(2))
-    return ("主人，这是快捷指令菜单，发指令词就能秒回：\n\n"
-            "【常用】\n"
-            "1. 状态 - 看桥接健不健康\n"
-            "2. 任务 - 看进行中的长任务进度\n"
-            "3. 额度 - 秒回缓存的额度数字\n"
-            "4. 最新额度 - 查最新额度数字（约一两分钟）\n"
-            "5. 控制台 - 在 Muse App 的「微信桥接控制台（可选自建空间）」空间看状态和消息流水\n"
-            "6. 表情 - 让Muse发张表情图\n\n"
-            "【文件】\n"
-            "7. 存 - 把刚发的文件/图片存到文件床拿直链（可选, 需配置）\n"
-            "8. 转文字 - 提取刚发图片里的文字\n"
-            "9. 转 PDF - 把刚发的文件转成 PDF\n"
-            "10. 压缩 - 压缩刚发的图片/文件\n"
-            "11. 存草稿 内容 - 把灵感存进本地笔记目录\n"
-            "12. 相册 - 看最近发过的图片（存过文件床的有直链）\n\n"
-            "【提醒与记录】\n"
-            "13. 搜 关键词 - 搜最近聊天记录（注意带空格，如『搜 文件床』）\n"
-            "14. 提醒我… - 记一条待办提醒（如『提醒我 明天交报告』）\n"
-            "15. 待办 - 看未完成提醒列表\n"
-            "16. 完成 序号 / 删提醒 序号 - 处理待办（如『完成 1』）\n"
-            "17. 日程 内容 - 加日程（如『日程 明天下午3点开会』）\n"
-            "18. 日程 - 看未来日程列表\n"
-            "19. 取消日程 序号 - 取消日程（如『取消日程 1』）\n"
-            "20. 打卡 习惯 - 今日打卡（如『打卡 跑步』）\n"
-            "21. 习惯 - 看各习惯连续/累计天数\n\n"
-            "【小工具】\n"
-            "22. 润色 内容 - 把一句话改得更得体\n"
-            "23. 翻译 内容 - 中英互译\n"
-            "24. 天气 / 天气 城市 - 查今日天气，不带城市默认主人所在城市（约一分钟）\n"
-            "25. 汇率 币种 / 金额换算 - 如『汇率 美元』『100美元』（约一分钟）\n"
-            "26. 单位换算 - 如『10公里』『100华氏度』秒回\n\n"
-            "【设置】\n"
-            "27. 语音开 / 语音关 - 开关语音回复\n"
-            "28. 简洁模式 / 详细模式 / 正常模式 - 切换回复风格\n"
-            "29. 安静模式开 / 安静模式关 - 夜间安静模式（23:00-07:00 暂停语音、回复更简短）\n"
-            "30. 隐私开 / 隐私关 - 隐私模式（开启后对话不进流水和记忆）\n\n"
-            "【娱乐】\n"
-            "31. 玩游戏 - 成语接龙/猜数字/脑筋急转弯\n"
-            "32. 讲故事 - 睡前短故事（带语音，可加主题如『讲故事 小猫』）\n\n"
-            "【博客与邮件】\n"
-            "33. 博客 - 看博客最新文章（可选, 需主人配置博客, 约一分钟）\n"
-            "34. 评论 - 看博客最新文章的评论情况（约一分钟）\n"
-            "35. 邮件 - 看未读邮件摘要（可选, 需连接邮箱, 约一分钟）\n"
-            "36. 发邮件 … - 我写草稿，你确认后发送\n\n"
-            "【纪要与云盘】\n"
-            "37. 纪要开 / 纪要关 / 纪要取消 - 会议纪要模式（逐条记，关时整理）\n"
-            "38. 云盘 - 看文件床已知文件和直链（约一分钟）\n"
-            "39. 删文件 文件名 - 删文件床文件（先确认再处理）\n\n"
-            "【代码与行情】\n"
-            "40. 运行 代码 - 跑 Python/JS 小片段（纯计算，限时 10 秒）\n"
-            "41. 股票 代码或名称 - 查行情（约一分钟）\n"
-            "42. 加自选 代码 / 删自选 代码 / 自选股 - 管理自选股\n\n"
-            "【识别与总结】\n"
-            "43. 截图 链接 - 打开网页截图发回（发链接回『截图』也行）\n"
-            "44. 总结 - 提炼最近一小时对话要点\n"
-            "45. 发二维码/名片图片 - 自动解码或整理联系人信息\n\n"
-            "46. 自检 - 检查桥接健康并自动修复小问题\n"
-            "47. 优化建议 - 根据使用习惯推荐新功能（约一分钟）\n"
-            "48. 帮助 / 菜单 - 显示这个菜单\n"
-            "49. 找文件 关键词 - 找发过的文件（如『找文件 报告』）\n"
-            "50. 再发文件 序号 - 重发找到的文件（如『再发文件 1』）\n\n"
-            "重要事项（长任务完成、任务失败等）我可以直接发微信提醒你，"
-            "不用等你先发消息。\n\n"
-            "其他事情直接正常发消息就行，我照常处理。")
+    if command in ("帮助", "菜单"):
+        return _quick_help_text()
+    if command.startswith("帮助 "):
+        return _quick_help_text(command[len("帮助 "):].strip())
+    return _quick_help_text()
 
 
 def mark_processed(message_id):

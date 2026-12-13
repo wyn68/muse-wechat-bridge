@@ -5,3 +5,5 @@
 可靠性中优先级四项（2026-12-13 借鉴 muse-vx-ilink）：发送账本 send-ledger.json 意图先行（固定 client_id、已 sent 同 key 不再发、损坏 fail-closed 拒绝发送）；self-check 报 ledger_corrupt 时不要反复重试发送，先报告主人，确认无未送达消息后才运行 bridge.py send-ledger-repair（备份损坏文件后重建）。状态文件损坏自检会自动隔离改名 .corrupt-时间戳 保留现场（账本/凭据除外）。游标两段式提交（落盘 inbox 后才推进，失败记 cursor-pending.json 自动补交），崩溃重拉靠入站去重。告警防抖：轮询失败满 10 分钟才主动推微信、token 过期首报+每小时复报、恢复报平安、夜间非紧急只记不推；self-check/alert-check 输出 alerts 动作，守护据此在主聊天同步。health 含 getconfig 活探针 probe（5 分钟缓存）、send_ledger、corrupt_files、alerts；bridge.py smoke-test（--send-test 真发测试）/preflight 做端到端与环境自检。
 
 小件五项（2026-12-13 借鉴 muse-vx-ilink 对照剩余项）：陌生发送者只登记 unknown-senders.json（合并计数、不存正文、绝不回复），health/self-check 的 unknown_senders 字段暴露计数，bridge.py unknown-senders 脱敏查看；批准只能在主聊天经主人确认后改白名单，微信里绝不批准陌生人。入站未知消息类型在 inbox 标 unknown_item_types、text 附「[未知消息类型 X]」，如实回复看不懂请换文字/截图，不猜内容。media 总量上限 settings.media_max_bytes（默认 2 GiB，0 关闭），cleanup 超限按最旧删（引用/近 7 天豁免），health.media 暴露总量/上限/over_cap。绑定/重绑成功自动发欢迎确认（只在 bind 成功触发），失败 health 降级并走告警。审计日志 delivery-audit/selfheal-log 各保留最新 5000 行。
+排版：自检/异常汇报先报结论（正常/发现几项/修好几项），再编号列问题（条目间空行），每条标已修复/待处理。
+
