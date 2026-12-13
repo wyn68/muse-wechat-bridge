@@ -7764,6 +7764,242 @@ def _quick_unit_text(text):
     return f"主人，{result}。" if result else None
 
 
+# ---------- 天气/汇率秒回 (2026-12-13 并行优化) ----------
+# 天气/汇率是确定性查询, 不进 worker 慢链路 (冷启动+确认+联网核对
+# 叠加体感更慢): 桥接直接查免 key 公开 API + 本地缓存秒回, 不发
+# 即时确认; API 失败返回 None, handle_quick_command 转 worker 并先
+# 确认。数据源: Open-Meteo (地理编码+预报), ExchangeRate-API 开放
+# 接口。只发公开查询参数 (城市名/币种), 不带任何凭证或聊天内容。
+WEATHER_CACHE_FILE = os.path.join(HERE, "weather-cache.json")
+WEATHER_CACHE_TTL = 20 * 60      # 预报缓存 20 分钟
+EXCHANGE_CACHE_TTL = 60 * 60     # 汇率缓存 1 小时
+_WMO_CODES = {
+    0: "晴", 1: "晴间多云", 2: "多云", 3: "阴", 45: "雾", 48: "雾凇",
+    51: "毛毛雨", 53: "毛毛雨", 55: "毛毛雨", 56: "冻毛毛雨",
+    57: "冻毛毛雨", 61: "小雨", 63: "中雨", 65: "大雨",
+    66: "冻雨", 67: "冻雨", 71: "小雪", 73: "中雪", 75: "大雪",
+    77: "雪粒", 80: "阵雨", 81: "阵雨", 82: "暴雨", 85: "阵雪",
+    86: "阵雪", 95: "雷阵雨", 96: "雷阵雨伴冰雹", 99: "雷阵雨伴冰雹",
+}
+_DAY_WORDS = {"今天": 0, "今日": 0, "明天": 1, "明日": 1,
+              "后天": 2, "大后天": 3}
+# 「天气」「天气 北京」「天气 明天」「天气 北京 明天」
+_WEATHER_CMD_RE = re.compile(r"^天气(?:\s+(\S+))?(?:\s+(\S+))?$")
+# 「今天天气怎么样」「北京天气」「明天北京天气如何」「查一下天气」
+_WEATHER_ASK_RE = re.compile(
+    r"^(?:查一下|查查|看看)?\s*"
+    r"(今天|今日|明天|明日|后天|大后天)?\s*"
+    r"([\u4e00-\u9fa5]{0,6}?)\s*"
+    r"(今天|今日|明天|明日|后天|大后天)?\s*"
+    r"天气(?:怎么样|如何|咋样|呢)?[?？!！。~～]*$")
+_CURRENCY_WORDS = {
+    "美元": "USD", "美金": "USD", "欧元": "EUR", "英镑": "GBP",
+    "日元": "JPY", "日币": "JPY", "港币": "HKD", "港元": "HKD",
+    "韩元": "KRW", "澳元": "AUD", "加元": "CAD", "人民币": "CNY",
+    "台币": "TWD", "新台币": "TWD", "瑞士法郎": "CHF", "卢布": "RUB",
+    "泰铢": "THB", "新加坡元": "SGD", "新币": "SGD",
+}
+_CURRENCY_NAMES = {v: k for k, v in _CURRENCY_WORDS.items()
+                   if k not in ("美金", "日币", "港元", "新币")}
+_EXCHANGE_CMD_RE = re.compile(
+    r"^汇率\s*([\u4e00-\u9fa5]{2,4}|[A-Za-z]{3})$")
+_EXCHANGE_AMOUNT_RE = re.compile(
+    r"^(\d+(?:\.\d+)?)\s*"
+    r"([\u4e00-\u9fa5]{2,4}|USD|EUR|GBP|JPY|HKD|KRW|AUD|CAD|CNY|TWD|CHF|RUB|THB|SGD)"
+    r"(?:等于多少(?:人民币|钱)?|换(?:成)?人民币|是多少人民币)?[?？]?$",
+    re.I)
+
+
+def _default_city():
+    city = os.environ.get("BRIDGE_DEFAULT_CITY", "").strip()
+    if city:
+        return city
+    try:
+        city = str((load_json(SETTINGS_FILE) or {})
+                   .get("default_city") or "").strip()
+    except Exception:
+        city = ""
+    return city or "北京"
+
+
+def _http_get_json(url, timeout=6):
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "muse-wechat-bridge/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def _weather_cache():
+    data = load_json(WEATHER_CACHE_FILE)
+    return data if isinstance(data, dict) else {}
+
+
+def _geocode_city(city, cache):
+    """城市名 -> (显示名, lat, lon); 坐标永久缓存, 失败返回 None。"""
+    geo = cache.setdefault("geo", {})
+    if city in geo:
+        return geo[city]
+    url = ("https://geocoding-api.open-meteo.com/v1/search?name="
+           + urllib.parse.quote(city)
+           + "&count=5&language=zh&format=json")
+    results = (_http_get_json(url) or {}).get("results") or []
+    if not results:
+        return None
+    # 同名城市优先: 名字完全一致 > 中国境内 > 人口多 (同名小镇不抢大城市)
+    results.sort(key=lambda r: (r.get("name") != city,
+                                r.get("country_code") != "CN",
+                                -(r.get("population") or 0)))
+    top = results[0]
+    entry = [top.get("name") or city, top["latitude"], top["longitude"],
+             top.get("admin1") or ""]
+    geo[city] = entry
+    return entry
+
+
+def _quick_weather_text(city, day_offset):
+    """天气秒回; 查不到/接口失败返回 None 转 worker。"""
+    city = (city or "").strip() or _default_city()
+    cache = _weather_cache()
+    try:
+        geo = _geocode_city(city, cache)
+        if not geo:
+            return None
+        name, lat, lon, admin1 = geo
+        key = f"{lat:.3f},{lon:.3f}"
+        forecasts = cache.setdefault("forecast", {})
+        entry = forecasts.get(key) or {}
+        if time.time() - entry.get("at", 0) > WEATHER_CACHE_TTL:
+            url = ("https://api.open-meteo.com/v1/forecast?latitude="
+                   f"{lat}&longitude={lon}"
+                   "&current=temperature_2m,apparent_temperature,"
+                   "weather_code,wind_speed_10m"
+                   "&daily=weather_code,temperature_2m_max,"
+                   "temperature_2m_min,precipitation_probability_max"
+                   "&timezone=Asia%2FShanghai&forecast_days=4")
+            entry = {"at": time.time(), "data": _http_get_json(url)}
+            forecasts[key] = entry
+            save_json(WEATHER_CACHE_FILE, cache, mode=0o600)
+        data = entry["data"]
+        daily = data.get("daily") or {}
+        idx = min(max(day_offset, 0), len(daily.get("time") or [1]) - 1)
+        day_label = ("今天", "明天", "后天", "大后天")[idx] \
+            if idx < 4 else daily["time"][idx]
+        code = (daily.get("weather_code") or [None])[idx]
+        cond = _WMO_CODES.get(code, "天气状况未知")
+        tmax = (daily.get("temperature_2m_max") or [None])[idx]
+        tmin = (daily.get("temperature_2m_min") or [None])[idx]
+        rain = (daily.get("precipitation_probability_max") or [None])[idx]
+        place = admin1 if admin1 and name in admin1 else \
+            name if not admin1 else f"{admin1}{name}"
+        lines = [f"{'主人'}，{place}{day_label}{cond}。", ""]
+        if idx == 0:
+            cur = data.get("current") or {}
+            if cur.get("temperature_2m") is not None:
+                feel = cur.get("apparent_temperature")
+                lines.append(
+                    f"- 现在 {round(cur['temperature_2m']):.0f}°C"
+                    + (f"（体感 {round(feel):.0f}°C）" if feel is not None
+                       else ""))
+            if cur.get("wind_speed_10m") is not None:
+                lines.append(f"- 风速 {cur['wind_speed_10m']:.0f} km/h")
+        if tmin is not None and tmax is not None:
+            lines.append(f"- 气温 {round(tmin):.0f}°C ~ {round(tmax):.0f}°C")
+        if rain is not None:
+            lines.append(f"- 降水概率最高 {rain:.0f}%")
+        if tmax is not None and tmax <= 5:
+            lines += ["", "挺冷的，出门穿厚点、注意保暖。"]
+        elif rain is not None and rain >= 50:
+            lines += ["", "大概率有降水，出门记得带伞。"]
+        elif tmax is not None and tmax >= 32:
+            lines += ["", "挺热的，注意防暑补水。"]
+        return "\n".join(lines)
+    except Exception as e:
+        log(f"quick weather failed city={city} err={e}")
+        return None
+
+
+def _quick_exchange_text(code, amount=None):
+    """汇率秒回 (兑人民币); 接口失败返回 None 转 worker。"""
+    code = code.upper()
+    cache = _weather_cache()
+    try:
+        rates = cache.setdefault("rates", {})
+        entry = rates.get(code) or {}
+        if time.time() - entry.get("at", 0) > EXCHANGE_CACHE_TTL:
+            data = _http_get_json(
+                f"https://open.er-api.com/v6/latest/{code}")
+            cny = (data.get("rates") or {}).get("CNY")
+            if not cny:
+                return None
+            entry = {"at": time.time(), "cny": cny,
+                     "updated": data.get("time_last_update_unix")}
+            rates[code] = entry
+            save_json(WEATHER_CACHE_FILE, cache, mode=0o600)
+        rate = entry["cny"]
+        name = _CURRENCY_NAMES.get(code, code)
+        when = ""
+        if entry.get("updated"):
+            dt = datetime.fromtimestamp(entry["updated"], SHANGHAI_TZ)
+            when = f"（{dt.month}月{dt.day}日汇率）"
+        if amount is not None:
+            return (f"{'主人'}，{_fmt_num(amount)} {name} ≈ "
+                    f"{_fmt_num(amount * rate)} 元人民币{when}，"
+                    f"按 1 {name} = {_fmt_num(rate)} 元算的。")
+        return (f"{'主人'}，1 {name} = {_fmt_num(rate)} 元人民币{when}；"
+                f"100 {name} ≈ {_fmt_num(100 * rate)} 元。")
+    except Exception as e:
+        log(f"quick exchange failed code={code} err={e}")
+        return None
+
+
+def _match_weather_command(text):
+    """天气问法 -> '天气查询 城市|偏移' 或 None。防误伤: 「天气真好」
+    「聊聊天气」不命中 (城市段限 6 字内且整句须以天气问法收尾)。"""
+    m = _WEATHER_CMD_RE.match(text)
+    if m:
+        city, day = "", 0
+        for part in (m.group(1), m.group(2)):
+            if not part:
+                continue
+            if part in _DAY_WORDS:
+                day = _DAY_WORDS[part]
+            elif len(part) <= 8:
+                city = part
+            else:
+                return None
+        return f"天气查询 {city}|{day}"
+    m = _WEATHER_ASK_RE.match(text)
+    if m and (m.group(1) or m.group(2) or m.group(3)
+              or text.startswith(("查", "看看"))):
+        day = _DAY_WORDS.get(m.group(1) or m.group(3) or "", 0)
+        city = (m.group(2) or "").strip()
+        if city in ("的", "了"):
+            city = ""
+        if city in ("聊聊", "说说", "谈谈", "看看", "问问", "想想"):
+            return None
+        return f"天气查询 {city}|{day}"
+    if text in ("天气怎么样", "天气如何"):
+        return "天气查询 |0"
+    return None
+
+
+def _match_exchange_command(text):
+    m = _EXCHANGE_CMD_RE.match(text)
+    if m:
+        word = m.group(1)
+        code = _CURRENCY_WORDS.get(word) or \
+            (word.upper() if len(word) == 3 and word.isalpha() else None)
+        return f"汇率查询 {code}|" if code else None
+    m = _EXCHANGE_AMOUNT_RE.match(text)
+    if m:
+        word = m.group(2)
+        code = _CURRENCY_WORDS.get(word) or word.upper()
+        if code == "CNY":
+            return None
+        return f"汇率查询 {code}|{m.group(1)}"
+    return None
+
+
 def match_quick_command(msg):
     """纯文本消息去空格后与指令完全匹配才命中, 返回指令名或 None。
     带图片/文件/语音的消息不算 (语音转文字说"状态"也不触发)。"""
@@ -7810,6 +8046,12 @@ def match_quick_command(msg):
         return f"重试 {m.group(1)}"
     if _UNIT_RE.match(text):
         return "单位换算 " + text
+    weather = _match_weather_command(text)
+    if weather:
+        return weather
+    exchange = _match_exchange_command(text)
+    if exchange:
+        return exchange
     return None
 
 
@@ -8165,8 +8407,8 @@ HELP_CATEGORIES = [
     ("小工具", "润色、翻译、天气、换算", [
         ("润色 内容", "把一句话改得更得体"),
         ("翻译 内容", "中英互译"),
-        ("天气 城市", "查今日天气（约一分钟）"),
-        ("汇率 币种", "查汇率，如 `汇率 美元`、`100美元`"),
+        ("天气 城市", "查天气秒回，不带城市查默认城市"),
+        ("汇率 币种", "查汇率秒回，如 `汇率 美元`、`100美元`"),
         ("10公里", "单位换算秒回，如 `100华氏度`"),
     ]),
     ("设置", "语音、风格、安静、隐私", [
@@ -8332,14 +8574,17 @@ def quick_command_reply(command):
     if command == "翻译":
         return ("主人，格式是『翻译 内容』，中英自动判断方向，"
                 "比如『翻译 你好世界』或『翻译 hello world』。")
+    if command.startswith("天气查询 "):
+        city, _, day = command[len("天气查询 "):].partition("|")
+        return _quick_weather_text(city, int(day or 0))
+    if command.startswith("汇率查询 "):
+        code, _, amount = command[len("汇率查询 "):].partition("|")
+        return _quick_exchange_text(
+            code, float(amount) if amount else None)
     if command == "天气":
-        return ("主人，格式是『天气 城市』，比如『天气 北京』，"
-                "我查完回你（约一分钟）。告诉我你在哪个城市，"
-                "以后发『天气』我就直接查那儿的。")
+        return _quick_weather_text("", 0)
     if command == "汇率":
-        return ("主人，格式是『汇率 币种』或直接发金额换算，"
-                "比如『汇率 美元』『100美元』，我查真实汇率回你"
-                "（约一分钟）。")
+        return _quick_exchange_text("USD")
     if command.startswith("单位换算 "):
         return _quick_unit_text(command[len("单位换算 "):])
     if command == "搜" or command.startswith("搜 "):
@@ -8434,6 +8679,11 @@ def handle_quick_command(token, base, from_user, msg, command):
         except Exception as e:
             log(f"quick: build reply failed cmd={command} err={e}")
             reply = "主人，这个指令我刚没查成，稍后再发一次试试。"
+        if reply is None:
+            # 天气/汇率接口失败: 不秒回, 转 worker 查 (poll 落正常
+            # 流程会先发即时确认), 不标记已处理防漏回
+            log(f"quick: '{command}' api failed -> worker")
+            return False
         global _outbox_privacy_exempt
         if command in PRIVACY_TOGGLE_COMMANDS:
             _outbox_privacy_exempt = True
