@@ -1,0 +1,31 @@
+# muse-wechat-bridge Skill 打包清单
+# 根目录 SKILL.md 为技能入口 (frontmatter: name/description),
+# 本文件声明技能文件构成, 供支持 skill.yaml 的安装器校验完整性。
+name: muse-wechat-bridge
+version: 1.1.0
+description: 把 Muse 接入微信（腾讯官方 iLink / ClawBot 协议）：部署、扫码绑定、长轮询秒级收消息与回复、主动推送、warm-wait 守候、可靠性全套、健康检查与故障处理。
+entry: SKILL.md
+license: MIT
+files:
+  - SKILL.md
+  - README.md
+  - SECURITY.md
+  - LICENSE
+  - references/troubleshooting.md
+  - references/upgrade.md
+  - bridge/bridge.py
+  - bridge/video_parse.py
+  - bridge/MEMORY_POLICY.md
+  - bridge/requirements.txt
+  - bridge/hook-features/
+  - bridge/examples/
+runtime:
+  python: ">=3.10"
+  dependencies:
+    - segno
+    - pilk
+  network:
+    - ilinkai.weixin.qq.com
+    - novac2c.cdn.weixin.qq.com
+# 运行时数据 (credentials.json/inbox/outbox/索引等) 只存本机,
+# 不属于技能包, 升级时保留不覆盖 (见 references/upgrade.md)。

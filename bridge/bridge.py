@@ -70,6 +70,9 @@
     原文映射 (隐私模式不入), 引用消息解析 quoted_text/被引用媒体
     路径进 inbox; cleanup 时被引用媒体豁免删除。
   smoke-test    端到端自检 (只读; --send-test 才真发主动推送测试)
+  doctor        一键验收 (preflight+smoke-test+health 汇总,
+                零 FAIL 通过; --json 输出 JSON)
+  file-index    按关键词查文件索引 JSON (找文件/再发文件的数据源)
   preflight     环境预检 (Python/依赖/目录权限/服务文件, 只读)
   alert-check   告警防抖评估 (到期主动推微信, 输出供主聊天同步;
                 --dry-run 只看不发)
@@ -398,6 +401,10 @@ ALERT_STATE_FILE = os.path.join(HERE, "alert-state.json")
 CURSOR_PENDING_FILE = os.path.join(HERE, "cursor-pending.json")
 PROBE_STATE_FILE = os.path.join(HERE, "probe-state.json")
 UNKNOWN_SENDERS_FILE = os.path.join(HERE, "unknown-senders.json")
+FILE_INDEX_FILE = os.path.join(HERE, "file-index.json")
+FILE_INDEX_SEARCH_FILE = os.path.join(HERE, "file-index-search.json")
+FILE_INDEX_MAX = 500
+BACKLOG_ALERT_SECONDS = 300  # 未处理超 5 分钟且无活跃认领=Agent 积压
 DELIVERY_ECHO_TIMEOUT_SECONDS = 120
 KNOWN_ITEM_TYPES = {1, 2, 3, 4, 5}  # 文本/图片/语音/文件/视频
 UNKNOWN_SENDERS_MAX = 100           # 登记上限, 超出淘汰最久未见
@@ -656,6 +663,270 @@ def cmd_unknown_senders(args):
 # (poll 单线程, handle_quick_command 发送前后置位/复位)。
 _outbox_privacy_exempt = False
 
+# ---------- 高优先级五项 (2026-12-13 借鉴同类仓库, 只借机制) ----------
+# 2) 文件索引找回 3) Agent 积压反向告警 4) 发送正文守卫
+# 5) doctor 一键验收 (见 smoke/preflight 后)。Markdown 渲染实测
+# 只发测试消息待主人确认, 不改纯文本结论。
+
+_SEND_GUARD_FLAG_RE = re.compile(
+    r"(?:^|\s)--(message-id|context-token|key|force|idle|cap)"
+    r"(?:=|\s|$)")
+_SEND_GUARD_TOKEN_LABEL_RE = re.compile(
+    r"(?i)(context_token|bot_token)\s*[:=]\s*\S{8,}")
+_SEND_GUARD_BARE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-+/=]{40,}$")
+
+
+def validate_outbound_text(text, source="send"):
+    """发送正文守卫: 空正文/参数滑入/token 形态直接拒绝。
+    只拦明确形态: 正文以 -- 开头、含桥接参数标志串、带
+    context_token=/bot_token= 标签值、或整条就是一串长 token。
+    正常代码/链接/讨论参数名 (无 -- 前缀) 不误拦。返回拒绝
+    原因或 None; 拒绝记审计 (不记正文/token)。"""
+    reason = None
+    if text is None or not str(text).strip():
+        reason = "empty text"
+    else:
+        t = str(text).strip()
+        if t.startswith("--"):
+            reason = "text starts with -- (参数滑入?)"
+        elif _SEND_GUARD_FLAG_RE.search(t):
+            reason = "text contains bridge flag (参数滑入?)"
+        elif _SEND_GUARD_TOKEN_LABEL_RE.search(t):
+            reason = "text contains token label value"
+        elif _SEND_GUARD_BARE_TOKEN_RE.match(t):
+            reason = "text looks like a bare token"
+    if reason:
+        try:
+            delivery_audit("send_guard_reject", source=source,
+                           reason=reason)
+        except Exception:
+            pass
+        log(f"send-guard: rejected source={source} reason={reason}")
+    return reason
+
+
+def _file_index_locked(fn):
+    fd = os.open(FILE_INDEX_FILE + ".lock",
+                 os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        data = load_json(FILE_INDEX_FILE)
+        items = data if isinstance(data, list) else []
+        result, changed = fn(items)
+        if changed:
+            items.sort(key=lambda i: i.get("at") or 0, reverse=True)
+            del items[FILE_INDEX_MAX:]
+            save_json(FILE_INDEX_FILE, items, mode=0o600)
+        return result
+    finally:
+        os.close(fd)
+
+
+def load_file_index():
+    data = load_json(FILE_INDEX_FILE)
+    return data if isinstance(data, list) else []
+
+
+def register_file_index(path, direction, name=None, kind=None,
+                        now=None):
+    """登记入站/出站媒体文件供「找文件」找回。隐私模式不登记。
+    按 path+direction 去重更新时间。失败只记日志返回 False。"""
+    if not path:
+        return False
+    try:
+        if privacy_mode_on():
+            return False
+    except Exception:
+        pass
+    now = int(now or time.time())
+    try:
+        size = os.path.getsize(path) if os.path.isfile(path) else None
+    except OSError:
+        size = None
+
+    def fn(items):
+        for item in items:
+            if isinstance(item, dict) and item.get("path") == path \
+                    and item.get("direction") == direction:
+                item["at"] = now
+                if name:
+                    item["name"] = name
+                if size is not None:
+                    item["size"] = size
+                return True, True
+        items.append({
+            "name": name or os.path.basename(str(path)),
+            "path": path, "direction": direction,
+            "kind": kind, "size": size, "at": now})
+        return True, True
+
+    try:
+        return _file_index_locked(fn)
+    except Exception as e:
+        log(f"file-index: register failed err={e}")
+        return False
+
+
+def register_attachments_file_index(attachments, now=None):
+    added = 0
+    for att in attachments or []:
+        if att.get("path") and register_file_index(
+                att["path"], "in", name=att.get("file_name"),
+                kind=att.get("type"), now=now):
+            added += 1
+    return added
+
+
+def file_index_backfill():
+    """从 inbox 附件/outbox 路径回填历史文件 (隐私条目无路径,
+    天然不入)。只补缺失, 返回回填条数。"""
+    known = {(i.get("path"), i.get("direction"))
+             for i in load_file_index() if isinstance(i, dict)}
+    added = 0
+    for line in _read_lines(INBOX_FILE):
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if rec.get("privacy"):
+            continue
+        for att in rec.get("attachments") or []:
+            p = att.get("path")
+            if p and (p, "in") not in known and register_file_index(
+                    p, "in", name=att.get("file_name"),
+                    kind=att.get("type"),
+                    now=int(rec.get("received_at") or time.time())):
+                known.add((p, "in"))
+                added += 1
+    for line in _read_lines(OUTBOX_FILE):
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        p = rec.get("path")
+        if p and rec.get("ok") and not rec.get("privacy") \
+                and (p, "out") not in known and register_file_index(
+                    p, "out", kind=rec.get("kind"),
+                    now=int(rec.get("sent_at") or time.time())):
+            known.add((p, "out"))
+            added += 1
+    return added
+
+
+def search_file_index(keyword, limit=10):
+    """按文件名/路径不区分大小写匹配, 最近优先, 只回仍存在文件。"""
+    try:
+        file_index_backfill()
+    except Exception as e:
+        log(f"file-index: backfill failed err={e}")
+    kw = str(keyword or "").strip().lower()
+    items = [i for i in load_file_index()
+             if isinstance(i, dict) and i.get("path")
+             and os.path.isfile(i["path"])
+             and (not kw or kw in str(i.get("name", "")).lower()
+                  or kw in str(i["path"]).lower())]
+    items.sort(key=lambda i: i.get("at") or 0, reverse=True)
+    return items[:limit]
+
+
+def _fmt_file_size(size):
+    if size is None:
+        return "大小不明"
+    if size >= 1024 * 1024:
+        return f"{size / 1024 / 1024:.1f} MB"
+    if size >= 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size} B"
+
+
+def _quick_find_file_text(keyword):
+    keyword = str(keyword or "").strip()
+    if not keyword:
+        return ("主人，格式是『找文件 关键词』，比如『找文件 报告』，"
+                "我列出匹配文件，再回『再发文件 序号』重发。")
+    items = search_file_index(keyword)
+    if not items:
+        return (f"主人，没找到名字里带『{keyword}』的文件。"
+                "换个关键词试试，或先发个文件给我登记。")
+    try:
+        save_json(FILE_INDEX_SEARCH_FILE, {
+            "keyword": keyword, "at": int(time.time()),
+            "paths": [i["path"] for i in items]}, mode=0o600)
+    except Exception as e:
+        log(f"file-index: save search failed err={e}")
+    lines = [f"主人，找到 {len(items)} 个带『{keyword}』的文件"
+             "（最近在前）："]
+    for n, item in enumerate(items, 1):
+        ts = item.get("at")
+        stamp = ""
+        if ts:
+            try:
+                dt = datetime.fromtimestamp(ts, SHANGHAI_TZ)
+                stamp = f"{dt.month}月{dt.day}日 {dt:%H:%M} "
+            except Exception:
+                stamp = ""
+        direction = "你发的" if item.get("direction") == "in" else "我发的"
+        lines.append(f"{n}. {item.get('name')}（{direction}，"
+                     f"{stamp}{_fmt_file_size(item.get('size'))}）")
+    lines.append("回『再发文件 序号』我就重发，比如『再发文件 1』。")
+    return "\n\n".join(lines)
+
+
+def _resend_file_path(index):
+    data = load_json(FILE_INDEX_SEARCH_FILE) or {}
+    paths = data.get("paths") or []
+    if 1 <= index <= len(paths):
+        return paths[index - 1]
+    return None
+
+
+def agent_backlog_info(now=None):
+    """Agent 积压: 桥活着但没人处理。未处理消息最老等待超
+    阈值且无活跃认领/活跃批次时成立。与自检卡住检测区分:
+    自检看孤儿认领/心跳, 这里看无人认领的滞留。"""
+    now = now or time.time()
+    processed = _processed_ids()
+    unprocessed = []
+    for line in _read_lines(INBOX_FILE):
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if str(rec.get("message_id")) not in processed:
+            unprocessed.append(rec)
+    if not unprocessed:
+        return {"backlog": False, "unprocessed": 0,
+                "oldest_wait_seconds": None, "active_claim": False}
+    oldest = min((r.get("received_at") or now) for r in unprocessed)
+    oldest_wait = int(now - oldest)
+    active_claim = False
+    for rec in unprocessed:
+        claim = os.path.join(CLAIMS_DIR, str(rec.get("message_id")))
+        try:
+            if now - os.path.getmtime(claim) <= CLAIM_STALE_SECONDS:
+                active_claim = True
+                break
+        except OSError:
+            continue
+    if not active_claim:
+        entries = load_json(ACTIVE_BATCHES_FILE) or []
+        if isinstance(entries, list):
+            for e in entries:
+                if isinstance(e, dict) and now - float(
+                        e.get("claimed_at") or 0) <= CLAIM_STALE_SECONDS:
+                    active_claim = True
+                    break
+    return {
+        "backlog": bool(oldest_wait > BACKLOG_ALERT_SECONDS
+                        and not active_claim),
+        "unprocessed": len(unprocessed),
+        "oldest_wait_seconds": oldest_wait,
+        "active_claim": active_claim,
+        "threshold_seconds": BACKLOG_ALERT_SECONDS,
+    }
+
+
+
 def record_outbox(kind, ok, text=None, path=None, size=None, source="send",
                   context_token=None, attempts=None, error=None, extra=None):
     """把一次发送的最终结果追加到 outbox.jsonl。只记哈希前缀关联会话,
@@ -695,6 +966,8 @@ def record_outbox(kind, ok, text=None, path=None, size=None, source="send",
         for _mid in extra["server_message_ids"]:
             quote_cache_put(_mid, text,
                             [path] if path else None, direction="out")
+    if ok and path and kind in ("image", "file", "video", "voice"):
+        register_file_index(path, "out", kind=kind)
     try:
         # 共享锁: 与 cleanup 重写 outbox 时的独占锁互斥 (优化 7),
         # 防止清理换文件瞬间追加的记录写进旧文件丢失。
@@ -1129,6 +1402,8 @@ _STATE_JSON_SPECS = [
     ("cursor-pending.json", dict, True),
     ("probe-state.json", dict, True),
     ("unknown-senders.json", dict, True),
+    ("file-index.json", list, True),
+    ("file-index-search.json", dict, True),
     ("send-ledger.json", dict, False),
     ("credentials.json", dict, False),
 ]
@@ -1257,6 +1532,7 @@ ALERT_RULES = {
     "corrupt_files": (0, 3600, False),
     "delivery_anomaly": (0, 3600, False),
     "pending_backlog": (600, 3600, False),
+    "agent_backlog": (0, 1800, False),  # 条件本身已含 5 分钟阈值
     "bind_welcome_failed": (0, 3600, False),
 }
 
@@ -1312,13 +1588,15 @@ def _alert_conditions(health, now):
         conds["delivery_anomaly"] = (
             f"近 24 小时静默丢弃 {d.get('silent_drop_24h', 0)} 次、"
             f"投递无回声 {d.get('no_echo_24h', 0)} 次, 可能有漏回")
-    inbox = health.get("inbox") or {}
-    oldest = inbox.get("oldest_unprocessed_wait_seconds")
-    if oldest and oldest > 600:
-        conds["pending_backlog"] = (
-            f"有未处理消息已等待 {oldest} 秒 "
-            f"(共 {inbox.get('unprocessed', 0)} 条)")
-        conds["pending_backlog_since"] = now - oldest
+    # Agent 积压反向告警: 桥活着但 Agent 没处理 (无活跃认领)
+    backlog = health.get("agent_backlog") or agent_backlog_info(now)
+    if backlog.get("backlog"):
+        conds["agent_backlog"] = (
+            f"消息积压: {backlog.get('unprocessed', 0)} 条未处理、"
+            f"最老已等待 {backlog.get('oldest_wait_seconds')} 秒且无"
+            "活跃认领, Agent 可能卡住, 正在尝试恢复")
+        conds["agent_backlog_since"] = now - (
+            backlog.get("oldest_wait_seconds") or 0)
     # 小件 4: 绑定欢迎发送失败 (state 标记, 收到主人消息后清除)
     welcome_failed = (load_json(STATE_FILE) or {}).get(
         "bind_welcome_failed_at")
@@ -1646,6 +1924,71 @@ def cmd_preflight(args):
     report = preflight()
     print(json.dumps(report, ensure_ascii=False))
     return 0 if report["ok"] else 1
+
+
+def doctor():
+    """doctor 一键验收: preflight+smoke-test+health 汇总,
+    零 FAIL 才算通过 (critical 项)。只读不发消息。"""
+    checks = []
+
+    def add(section, name, ok, detail, critical=True):
+        checks.append({"section": section, "name": name,
+                       "ok": bool(ok), "detail": detail,
+                       "critical": bool(critical),
+                       "verdict": "PASS" if ok else "FAIL"})
+
+    try:
+        pre = preflight()
+        for ch in pre["checks"]:
+            add("preflight", ch["name"], ch["ok"], ch["detail"])
+    except Exception as e:
+        add("preflight", "preflight", False, f"异常 {type(e).__name__}")
+    try:
+        smoke = smoke_test(send_test=False)
+        for ch in smoke["checks"]:
+            add("smoke-test", ch["name"], ch["ok"], ch["detail"],
+                critical=ch.get("critical", True))
+    except Exception as e:
+        add("smoke-test", "smoke-test", False,
+            f"异常 {type(e).__name__}")
+    try:
+        health = collect_health(with_probe=False)
+        add("health", "status", health["status"] != "down",
+            f"status={health['status']} reasons={health['reasons']}")
+        backlog = health.get("agent_backlog") or {}
+        add("health", "agent_backlog", not backlog.get("backlog"),
+            f"unprocessed={backlog.get('unprocessed')} "
+            f"oldest_wait={backlog.get('oldest_wait_seconds')}s "
+            f"active_claim={backlog.get('active_claim')}",
+            critical=False)
+    except Exception as e:
+        add("health", "health", False, f"异常 {type(e).__name__}")
+    fails = [c for c in checks if not c["ok"] and c["critical"]]
+    return {"ok": not fails, "fail_count": len(fails),
+            "pass_count": sum(1 for c in checks if c["ok"]),
+            "checks": checks, "checked_at": int(time.time())}
+
+
+def cmd_doctor(args):
+    report = doctor()
+    if "--json" in args:
+        print(json.dumps(report, ensure_ascii=False))
+    else:
+        for ch in report["checks"]:
+            print(f"{ch['verdict']} [{ch['section']}] {ch['name']}: "
+                  f"{ch['detail']}")
+        print(f"doctor: {'零 FAIL, 验收通过' if report['ok'] else str(report['fail_count']) + ' 项 FAIL, 未通过'}"
+              f"（PASS {report['pass_count']}/{len(report['checks'])}）")
+    return 0 if report["ok"] else 1
+
+
+def cmd_file_index(args):
+    keyword = " ".join(args).strip()
+    items = search_file_index(keyword, limit=20)
+    print(json.dumps({"ok": True, "keyword": keyword,
+                      "count": len(items), "items": items},
+                     ensure_ascii=False))
+    return 0
 
 
 # ---------- 引用回复缓存 (可靠性三项之三) ----------
@@ -2479,6 +2822,7 @@ def collect_health(now=None, with_probe=False):
         "alerts": alert_summary(),
         "active_tasks": len(active),
         "unknown_senders": unknown_senders_summary(),
+        "agent_backlog": agent_backlog_info(now),
         "bind_welcome_failed_at": bind_welcome_failed_at,
         "context_token": ctx_info,
         # 小件 3: media 总量与上限一并暴露
@@ -4158,6 +4502,7 @@ def cmd_poll():
                         poll_started_at=int(time.time()), fail_streak=0)
     maybe_run_periodic_cleanup()
     last_cleanup_check = time.time()
+    last_alert_check = 0.0  # Agent 积压反向告警周期评估
     # 额度缓存: 每个整点自动查最新额度写入 quota-cache.json;
     # 启动时若本整点还没刷新过 (缓存早于本整点) 立刻补刷一次
     quota_hourly_state = {}
@@ -4195,6 +4540,12 @@ def cmd_poll():
         except Exception as e:
             log(f"quota: hourly refresh failed err={e}")
         update_health_state(fail_streak=fail_streak)
+        if time.time() - last_alert_check >= 60:
+            last_alert_check = time.time()
+            try:
+                evaluate_alerts()  # 积压/防抖告警, 状态机防刷屏
+            except Exception as e:
+                log(f"alert: periodic evaluate failed err={e}")
         try:
             resp = http_json(
                 "POST",
@@ -4434,6 +4785,11 @@ def cmd_poll():
             # 第三轮第二梯队 6: 主人发来的图片登记进相册 (按路径去重,
             # 积压重放也不重复); 失败只记日志不影响收消息。
             if not privacy_on:
+                try:
+                    register_attachments_file_index(attachments)
+                except Exception as e:
+                    log(f"poll: file-index register failed "
+                        f"id={msg.get('message_id')} err={e}")
                 try:
                     register_album_images(attachments)
                 except Exception as e:
@@ -4836,6 +5192,14 @@ def send_text_with(token, base, to_user, text, context_token, source="send",
     # 指令秒回/正式回复 whichever 先发, 避免提示过期); 先认领清除,
     # 发送失败再恢复待提示, 保证只提示一次且不丢。存文件床提示/媒体
     # 说明不算正式回复, 不附带。
+    guard_reason = validate_outbound_text(text, source=source)
+    if guard_reason:
+        record_outbox("text", False, text="[发送守卫拦截]",
+                      source=source, context_token=context_token,
+                      attempts=0, error=f"send_guard: {guard_reason}",
+                      extra={"guard_rejected": True})
+        return {"ok": False, "guard_rejected": True,
+                "error": f"send_guard: {guard_reason}", "attempts": 0}
     notice = None
     if source in ("ack", "quick", "send"):
         try:
@@ -6343,7 +6707,8 @@ QUICK_COMMANDS = ("状态", "任务", "额度", "帮助", "菜单", "自检",
                   "润色", "翻译", "汇率",
                   "日程", "打卡", "习惯", "相册",
                   "隐私开", "隐私关",
-                  "纪要开", "纪要关", "纪要取消", "确认删", "自选股")
+                  "纪要开", "纪要关", "纪要取消", "确认删", "自选股",
+                  "找文件", "再发文件")
 
 # 新第二梯队 5/6: 针对最近一批附件 (pending-save 登记) 的指令。
 # 有对应附件时不秒回、转 worker 处理 (见 handle_quick_command 与
@@ -6387,6 +6752,8 @@ _HABIT_CHECKIN_RE = re.compile(r"^打卡\s+(.+)$", re.S)
 # 第四轮 42/46: 「删文件 文件名」「加自选/删自选 代码」带空格才触发
 _DELETE_FILE_RE = re.compile(r"^删文件\s+(\S.+)$", re.S)
 _WATCHLIST_RE = re.compile(r"^(加自选|删自选)\s+(\S.{0,30})$", re.S)
+_FIND_FILE_RE = re.compile(r"^找文件\s+(.+)$", re.S)
+_RESEND_FILE_RE = re.compile(r"^再发文件\s+(\d+)$")
 
 # 第三轮第一梯队 29: 单位换算确定性计算, 桥接秒回。防误伤: 必须是
 # 「数字+单位」完全匹配 (如「10公里」), 「走了10公里」不触发。
@@ -6470,6 +6837,12 @@ def match_quick_command(msg):
     m = _WATCHLIST_RE.match(text)
     if m:
         return f"{m.group(1)} {m.group(2).strip()}"
+    m = _FIND_FILE_RE.match(text)
+    if m:
+        return "找文件 " + m.group(1).strip()
+    m = _RESEND_FILE_RE.match(text)
+    if m:
+        return f"再发文件 {m.group(1)}"
     if _UNIT_RE.match(text):
         return "单位换算 " + text
     return None
@@ -6815,6 +7188,11 @@ def quick_command_reply(command):
         return _quick_habits_text()
     if command == "相册":
         return _quick_album_text()
+    if command == "找文件" or command.startswith("找文件 "):
+        return _quick_find_file_text(command[len("找文件"):])
+    if command == "再发文件" or command.startswith("再发文件 "):
+        return ("主人，先发『找文件 关键词』看列表，再回"
+                "『再发文件 序号』重发。")
     if command in STYLE_COMMANDS:
         return _quick_style_text(command)
     if command in ("安静模式开", "安静模式关"):
@@ -6928,7 +7306,9 @@ def quick_command_reply(command):
             "45. 发二维码/名片图片 - 自动解码或整理联系人信息\n\n"
             "46. 自检 - 检查桥接健康并自动修复小问题\n"
             "47. 优化建议 - 根据使用习惯推荐新功能（约一分钟）\n"
-            "48. 帮助 / 菜单 - 显示这个菜单\n\n"
+            "48. 帮助 / 菜单 - 显示这个菜单\n"
+            "49. 找文件 关键词 - 找发过的文件（如『找文件 报告』）\n"
+            "50. 再发文件 序号 - 重发找到的文件（如『再发文件 1』）\n\n"
             "重要事项（长任务完成、任务失败等）我可以直接发微信提醒你，"
             "不用等你先发消息。\n\n"
             "其他事情直接正常发消息就行，我照常处理。")
@@ -6963,6 +7343,20 @@ def handle_quick_command(token, base, from_user, msg, command):
         send_typing(token, base, from_user, msg.get("context_token"), 1)
     context_token = msg.get("context_token")
     result = None
+    _resend_m = _RESEND_FILE_RE.match(command)
+    if _resend_m:
+        _path = _resend_file_path(int(_resend_m.group(1)))
+        if _path and os.path.isfile(_path):
+            try:
+                result = send_media(
+                    context_token, _path, source="quick-resend",
+                    caption=f"主人，这是你要重发的文件："
+                            f"{os.path.basename(_path)}")
+            except Exception as e:
+                log(f"quick: resend file failed err={e}")
+                result = None
+            if result and not result.get("ok"):
+                result = None
     if command == "表情":
         # 新第三梯队 8: 桥接直接发表情图 (context_token 在手,
         # 不用等 worker); 素材缺失/发送失败则落到文字兜底。
@@ -7568,8 +7962,10 @@ def _proactive_send_core(text, force=False):
     发送走 send_text_with 的重试/去重外逻辑, source=proactive 记 outbox
     (不存 context_token 原文)。失败明确报错, 不盲目反复重试。"""
     text = (text or "").strip()
-    if not text:
-        return {"ok": False, "error": "empty text"}
+    guard_reason = validate_outbound_text(text, source="proactive")
+    if guard_reason:
+        return {"ok": False, "guard_rejected": True,
+                "error": f"send_guard: {guard_reason}"}
     if not force and is_quiet_now():
         return {"ok": False, "error": "quiet hours",
                 "hint": "夜间安静时段非紧急不推; 紧急加 --force"}
@@ -8334,6 +8730,10 @@ def main():
         return cmd_send_ledger_repair(sys.argv[2:])
     if cmd == "unknown-senders":
         return cmd_unknown_senders(sys.argv[2:])
+    if cmd == "doctor":
+        return cmd_doctor(sys.argv[2:])
+    if cmd == "file-index":
+        return cmd_file_index(sys.argv[2:])
     print(f"unknown command: {cmd}")
     return 1
 

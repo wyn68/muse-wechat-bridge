@@ -44,7 +44,7 @@ python3 bridge.py preflight                  # 环境预检 (未绑定时凭据�
    - **收消息 poller**：systemd 用户服务常驻长轮询。把 `examples/wechat-bridge.service` 里的 `<BRIDGE_DIR>` 换成实际绝对路径，装到 `~/.config/systemd/user/wechat-bridge.service` 后 `systemctl --user daemon-reload && systemctl --user enable --now wechat-bridge`。无 systemd 的环境可用等价常驻方式跑 `python3 bridge.py poll`，但必须保证单实例、崩溃自动重启。
    - **唤醒 hook**：把 `examples/wechat-inbox.sh` 装到 `~/hooks/scripts/wechat-inbox.sh`（路径与安装目录一致），hook 定义按 `examples/hook-definition.template.json` 建（prompt 填 `examples/hook-prompt.md` 正文），轮询间隔 **5 秒（平台合法下限，不要调到 5 秒以下，否则唤醒失效漏回）**。新 hook 先 dry-run 验静默，再启用。
 4. **验证四件套**（缺一不可，全部实测再报通）：
-   - `python3 bridge.py health` → healthy（活探针验 token、主人白名单 1 人）；`python3 bridge.py smoke-test` 全项通过。
+   - `python3 bridge.py health` → healthy（活探针验 token、主人白名单 1 人）；`python3 bridge.py doctor` 零 FAIL（preflight+smoke-test+health 汇总验收）。
    - 主动推送：`printf '主人，主动推送测试成功' | python3 bridge.py proactive-send -` → 主人微信收到（需主人先发过至少一条消息刷新推送凭证）。
    - 主人在微信发一条 → 「正在输入」秒亮、回复秒级到。
    - 连发两三条 → 只回一条合并回复，不逐条回、不重复回。
@@ -70,7 +70,7 @@ python3 bridge.py preflight                  # 环境预检 (未绑定时凭据�
 
 绑定与收发：`qr`、`bind-wait <qrcode>`、`poll`、`send`、`typing`、`send-image/send-file/send-video/send-voice/send-media`、`speak`（TTS 转 mp3 文件发）、`proactive-send -`、`wait-next`、`claim`、`claim-pending`、`analyze <文件>`。
 任务与提醒：`task-start/task-update/task-done/task-list`、`remind-add/remind-list/remind-due/remind-notified`、`daily-stats`、`game-state`、`minutes-state`、`run-code`。
-运维：`status`、`health`、`self-check [--dry-run]`、`smoke-test [--send-test]`、`preflight`、`alert-check`、`cleanup [--dry-run]`、`settings`、`memory-status`、`memory-consolidated`、`usage-insights`、`quota-refresh`（可选）、`send-ledger-repair`、`unknown-senders`。
+运维：`status`、`health`、`doctor [--json]`（一键验收零 FAIL）、`self-check [--dry-run]`、`smoke-test [--send-test]`、`preflight`、`file-index [关键词]`（文件索引查询）、`alert-check`、`cleanup [--dry-run]`、`settings`、`memory-status`、`memory-consolidated`、`usage-insights`、`quota-refresh`（可选）、`send-ledger-repair`、`unknown-senders`。
 无参数运行 `python3 bridge.py` 打印完整说明。
 
 ## 可选配置（环境变量，未配置不影响核心）
@@ -102,3 +102,7 @@ python3 bridge.py preflight                  # 环境预检 (未绑定时凭据�
 - 主动推送凭证时效未知：过期自动去凭证重试一次，仍失败需主人先发一条消息刷新；如实报错不盲重试。
 - 投递回声服务端可能不回送：无回声只审计不重发，告警阈值已校准防误报。
 - 登录会话寿命不可预测，过期需重扫（告警会报）；出口网络不稳时偶发长轮询断开，驱动自动重连，守护兜底报告。
+
+## 升级
+
+只换知识层、保登录态：保留全部运行时数据（credentials/inbox/outbox/索引/设置），只替换代码与文档，重启后跑 `doctor` 零 FAIL 验收。详见 [references/upgrade.md](references/upgrade.md)。
