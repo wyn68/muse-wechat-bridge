@@ -56,7 +56,8 @@
   proactive-send 主动推送文本到微信 (用法: proactive-send -, 正文走 stdin;
                 借鉴 muse-vx-ilink: 用最近一条用户消息存下的 context_token
                 发送, 无需主人先发; 仅重要事项克制使用, 夜间安静时段
-                非紧急不推; context_token 时效未知, 失败如实报错不盲重试)
+                非紧急不推; context_token 约 4.5 小时过期 (生产实测经验值), health 显示
+                年龄/预计过期, 临近过期 degraded; 过期发一句微信即刷新不用重扫)
   可靠性三项 (2026-12-13 借鉴 muse-vx-ilink, 只借机制):
     投递回声确认: 发送成功记 delivery_pending, poll 收到机器人自己
     消息回声 (message_type=2) 匹配确认; 120 秒无回声记 no_echo 审计
@@ -450,14 +451,47 @@ def save_json(path, data, mode=None):
 # 主动推送重要事项。context_token 只存本机此文件, 绝不进聊天/记忆/
 # 日志明文 (日志只记 message_id)。时效未知, 过期时发送会报错。
 
-def save_last_context(from_user, context_token, message_id=None):
+CONTEXT_TOKEN_TTL_SECONDS = int(4.5 * 3600)  # 生产实测经验值
+CONTEXT_TOKEN_WARN_SECONDS = 1800  # 剩余 <30 分钟预警
+
+
+def context_token_age_info(now=None):
+    """context_token 年龄/预计过期 (不含 token 明文)。
+    借鉴 muse-wechat-ilink-skill 生产经验: context_token 约
+    4.5 小时过期, 发任意一句微信即刷新、不用重扫。"""
+    now = now or time.time()
+    data = load_json(LAST_CONTEXT_FILE) or {}
+    saved_at = data.get("saved_at")
+    if not data.get("context_token") or not saved_at:
+        return {"saved": False, "age_seconds": None,
+                "expected_ttl_seconds": CONTEXT_TOKEN_TTL_SECONDS,
+                "remaining_seconds_est": None, "near_expiry": False,
+                "expired_est": False,
+                "hint": f"尚无存档; 主人发一句微信即可刷新, 不用重扫"}
+    age = max(0, int(now - saved_at))
+    remaining = CONTEXT_TOKEN_TTL_SECONDS - age
+    return {"saved": True, "saved_at": int(saved_at),
+            "age_seconds": age,
+            "expected_ttl_seconds": CONTEXT_TOKEN_TTL_SECONDS,
+            "expires_at_est": int(saved_at) + CONTEXT_TOKEN_TTL_SECONDS,
+            "remaining_seconds_est": remaining,
+            "near_expiry": 0 <= remaining < CONTEXT_TOKEN_WARN_SECONDS,
+            "expired_est": remaining < 0,
+            "stale": bool(data.get("context_token_stale")),
+            "hint": (f"临近/已过预计过期; 主人发一句微信即可刷新, "
+                     "不用重扫") if remaining < CONTEXT_TOKEN_WARN_SECONDS
+                    else "预计仍在有效期内 (4.5 小时为经验值)"}
+
+
+def save_last_context(from_user, context_token, message_id=None,
+                      saved_at=None):
     if not from_user or not context_token:
         return False
     save_json(LAST_CONTEXT_FILE, {
         "from_user_id": from_user,
         "context_token": context_token,
         "message_id": str(message_id) if message_id else None,
-        "saved_at": int(time.time()),
+        "saved_at": int(saved_at or time.time()),
     }, mode=0o600)
     return True
 
@@ -481,7 +515,8 @@ def load_last_context():
             continue
         if rec.get("context_token") and rec.get("from_user_id"):
             save_last_context(rec["from_user_id"], rec["context_token"],
-                              rec.get("message_id"))
+                              rec.get("message_id"),
+                              saved_at=rec.get("received_at"))
             return load_json(LAST_CONTEXT_FILE)
     return None
 
@@ -2313,6 +2348,12 @@ def collect_health(now=None, with_probe=False):
     cursor_pending = os.path.exists(CURSOR_PENDING_FILE)
     if cursor_pending:
         flag(1, "游标待提交账本未补交 (commit 失败待恢复)")
+    ctx_info = context_token_age_info(now)
+    if bound and ctx_info["saved"] and (
+            ctx_info["near_expiry"] or ctx_info["expired_est"]
+            or ctx_info["stale"]):
+        flag(1, "context_token 临近/已过预计过期 (约 4.5 小时经验值), "
+                "主动推送可能失败; 发一句微信即可刷新, 不用重扫")
     bind_welcome_failed_at = (load_json(STATE_FILE) or {}).get(
         "bind_welcome_failed_at")
     if bind_welcome_failed_at:
@@ -2439,6 +2480,7 @@ def collect_health(now=None, with_probe=False):
         "active_tasks": len(active),
         "unknown_senders": unknown_senders_summary(),
         "bind_welcome_failed_at": bind_welcome_failed_at,
+        "context_token": ctx_info,
         # 小件 3: media 总量与上限一并暴露
         "media": {**media_stats,
                   "max_bytes": media_max,
@@ -3219,7 +3261,8 @@ def send_bind_welcome(c):
     return result
 
 
-def cmd_qr():
+def fetch_bind_qr():
+    """取绑定二维码并渲染 PNG; 返回 dict (含 qrcode/png/link)。"""
     c = creds()
     local_tokens = [c["bot_token"]] if c and c.get("bot_token") else []
     resp = http_json(
@@ -3232,14 +3275,19 @@ def cmd_qr():
     qrcode = resp.get("qrcode")
     content = resp.get("qrcode_img_content")
     if not qrcode or not content:
-        print(json.dumps({"ok": False, "resp_keys": list(resp.keys())}))
-        return 1
+        return {"ok": False, "resp_keys": list(resp.keys())}
     import segno
 
     png_path = os.path.join(HERE, "bind-qr.png")
     segno.make(content, error="m").save(png_path, scale=10, border=2)
-    print(json.dumps({"ok": True, "qrcode": qrcode, "png": png_path, "link": content}))
-    return 0
+    return {"ok": True, "qrcode": qrcode, "png": png_path,
+            "link": content}
+
+
+def cmd_qr():
+    result = fetch_bind_qr()
+    print(json.dumps(result))
+    return 0 if result.get("ok") else 1
 
 
 def cmd_bind_wait(qrcode):
@@ -3248,6 +3296,7 @@ def cmd_bind_wait(qrcode):
     deadline = time.time() + 8 * 60
     verify_code = None
     last_status = None
+    qr_refreshes = 0  # 码 1-2 分钟过期, 自动刷新最多 3 次
     while time.time() < deadline:
         qs = {"qrcode": qrcode}
         if verify_code:
@@ -3302,8 +3351,32 @@ def cmd_bind_wait(qrcode):
             print(json.dumps({"ok": False, "status": "need_verifycode",
                               "hint": "手机上显示了配对数字, 需要用户提供后带 verify_code 重试"}))
             return 2
+        if status == "expired" and qr_refreshes < 3:
+            qr_refreshes += 1
+            fresh = fetch_bind_qr()
+            if not fresh.get("ok"):
+                print(json.dumps({"ok": False, "status": "expired",
+                                  "error": "qr refresh failed",
+                                  "refreshes": qr_refreshes}))
+                return 1
+            qrcode = fresh["qrcode"]
+            host = FIXED_BASE
+            last_status = None
+            deadline = time.time() + 8 * 60
+            log(f"bind-wait qr expired, auto-refreshed "
+                f"({qr_refreshes}/3)")
+            print(json.dumps({"status": "qr_refreshed",
+                              "refreshes": qr_refreshes,
+                              "qrcode": qrcode, "png": fresh["png"],
+                              "link": fresh["link"],
+                              "hint": "二维码已自动刷新, 请扫新码"}),
+                  flush=True)
+            continue
         if status in ("expired", "verify_code_blocked"):
-            print(json.dumps({"ok": False, "status": status}))
+            print(json.dumps({"ok": False, "status": status,
+                              "refreshes": qr_refreshes,
+                              "hint": "二维码刷新已达上限或被拦截, "
+                                      "请重新运行 qr"}))
             return 1
         time.sleep(1)
     print(json.dumps({"ok": False, "status": "timeout"}))
@@ -4042,6 +4115,9 @@ def cmd_analyze(path):
     return 0
 
 
+MINUS14_WINDOW_SECONDS = 600  # -14 退避总窗口 10 分钟
+
+
 def poll_retry_wait(fail_streak):
     """优化 4: 长轮询断连退避 1/2/5/10/15 秒封顶。
     原来第 3 次失败起直接等 30 秒, 网络恢复了也要多等半分钟才收到消息。"""
@@ -4067,6 +4143,8 @@ def cmd_poll():
         cursor = _pending_cursor
     seen_ids = _seen_message_ids()
     fail_streak = 0
+    minus14_since = None  # -14 退避窗口起点 (可能自愈, 先不判失效)
+    minus14_streak = 0
     down_since = None  # 第三梯队 8: 本轮连续失败的开始时间, 恢复时算断线时长
     log("poll: started")
     # 第三梯队 8: 必须在覆盖心跳前检查上次心跳距今多久, 超过阈值
@@ -4144,7 +4222,33 @@ def cmd_poll():
         ret = resp.get("ret", 0)
         errcode = resp.get("errcode", 0)
         if ret == -14 or errcode == -14:
-            log("poll: token stale (-14), stop")
+            # 借鉴生产经验: -14 可能是退避窗口内暂时状态、可能
+            # 自愈, 不要立刻判绑定失效让用户重扫。先指数退避重试
+            # 总窗口 10 分钟, 期间不置 token_stale 不告警; 持续
+            # 超窗口才判真失效走既有告警。
+            now14 = time.time()
+            if minus14_since is None:
+                minus14_since = now14
+                minus14_streak = 0
+            minus14_streak += 1
+            elapsed14 = now14 - minus14_since
+            if elapsed14 < MINUS14_WINDOW_SECONDS:
+                wait14 = min(60, 5 * (2 ** min(minus14_streak - 1, 4)))
+                wait14 = min(wait14,
+                             max(1, int(MINUS14_WINDOW_SECONDS
+                                        - elapsed14)))
+                log(f"poll: -14 transient? backoff retry in {wait14}s "
+                    f"(streak={minus14_streak} "
+                    f"elapsed={int(elapsed14)}s/"
+                    f"{MINUS14_WINDOW_SECONDS}s, not stale yet)")
+                update_health_state(
+                    force=True, fail_streak=fail_streak,
+                    last_poll_error_at=int(now14),
+                    last_error="ret=-14 backoff (可能自愈)")
+                time.sleep(wait14)
+                continue
+            log("poll: token stale (-14 sustained "
+                f"{int(elapsed14)}s), stop")
             save_json(STATE_FILE, {"token_stale": True, "bound": True,
                                    "stale_at": int(time.time())})
             try:
@@ -4170,6 +4274,12 @@ def cmd_poll():
             time.sleep(wait)
             continue
         was_down = down_since is not None
+        if minus14_since is not None:
+            log("poll: -14 recovered after "
+                f"{int(time.time() - minus14_since)}s backoff, "
+                "binding still valid")
+            minus14_since = None
+            minus14_streak = 0
         fail_streak = 0
         if down_since is not None:
             # 第三梯队 8: 连续失败后恢复, 断得够久才登记待提示
@@ -7467,7 +7577,9 @@ def _proactive_send_core(text, force=False):
     if not ctx:
         return {"ok": False,
                 "error": "no saved context_token; "
-                         "等主人先发一条微信消息后再推"}
+                         "等主人先发一条微信消息后再推",
+                "hint": "发一句微信即可刷新, 不用重扫",
+                "context_token": context_token_age_info()}
     c = creds()
     if not c or not c.get("bot_token"):
         return {"ok": False, "error": "no credentials"}
@@ -7503,6 +7615,12 @@ def _proactive_send_core(text, force=False):
             except Exception as e:
                 log(f"proactive: mark stale failed err={e}")
     result["context_age_seconds"] = age
+    result["token_age_seconds"] = age
+    result["context_token"] = context_token_age_info()
+    if not result.get("ok"):
+        result.setdefault(
+            "hint", f"主动推送失败; 主人发一句微信即可刷新 "
+                    "context_token, 不用重扫 (约 4.5 小时过期经验值)")
     return result
 
 

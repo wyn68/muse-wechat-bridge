@@ -91,6 +91,10 @@ python3 bridge.py preflight                  # 环境预检 (未绑定时凭据�
 - 主动推送克制：重要事项才发；主人不找就别打扰；夜间非紧急不推。
 - hook 轮询不低于 5 秒；发送失败不盲重试；账本损坏 fail-closed，用 `send-ledger-repair` 人工修复。
 
+## 故障排查
+
+生产经验手册见 [references/troubleshooting.md](references/troubleshooting.md)：context_token 约 4.5 小时过期（发一句微信刷新、不用重扫，health 显示年龄/预计过期）、-14 先退避 10 分钟可能自愈不要立刻重扫、二维码过期自动刷新最多 3 次、静默丢弃与投递回声、语音气泡被吞改发 mp3、机器替换 unit 丢失恢复、重复回复/漏回排查、主动推送排查清单。桥断线/没回复时先读它并跑 health/smoke-test/self-check 看真实状态。
+
 ## 已知边界（实测口径，别过度承诺）
 
 - 收消息秒级、「正在输入」秒亮；回复速度取决于生成，简单问题几秒，干活类等干完。不是字面一秒回。

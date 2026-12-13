@@ -43,4 +43,4 @@
 
 开源 MIT，全部代码就在仓库里，无混淆、无二进制、无遥测。核心运行时只连接腾讯官方 iLink 域名（`ilinkai.weixin.qq.com`、`novac2c.cdn.weixin.qq.com`）；可选集成（文件床/视频解析兜底等）默认关闭，开启前 Muse 会先征得你同意。登录凭证只保存在你自己机器的本地文件（0600）里，绝不外传。安装前请让你的 Muse 先读 [SECURITY.md](SECURITY.md) 并逐项审查代码——审查清单、网络范围、卸载方法都写在里面。审查通过再装，任何一步都可回滚。
 
-部署细节、回复契约与已知边界见 [SKILL.md](SKILL.md)。
+部署细节、回复契约与已知边界见 [SKILL.md](SKILL.md)；生产经验与故障排查（context_token 约 4.5 小时过期、-14 退避自愈、静默丢弃、二维码自动刷新等）见 [references/troubleshooting.md](references/troubleshooting.md)。
