@@ -7,7 +7,7 @@
 把这句话发给你的 Muse：
 
 ```
-帮我用 muse-wechat-bridge 把微信接入你：<本仓库链接>
+帮我用 muse-wechat-bridge 把微信接入你：https://github.com/wyn68/muse-wechat-bridge
 ```
 
 剩下的 Muse 全包：安全审查、装依赖、出二维码、绑定、起驱动、验证。你只做两件事：**扫码**，然后**给机器人发首条消息**完成绑定。全程约 5 分钟。
