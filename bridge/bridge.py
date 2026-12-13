@@ -666,8 +666,8 @@ _outbox_privacy_exempt = False
 # ---------- 高优先级五项 (2026-12-13 借鉴同类仓库, 只借机制) ----------
 # 2) 文件索引找回 3) Agent 积压反向告警 4) 发送正文守卫
 # 5) doctor 一键验收 (见 smoke/preflight 后)。Markdown 渲染实测
-# 安卓实测完美渲染 Markdown (标题/加粗/列表/表格/代码块/引用),
-# hook 指令已启用适度 Markdown; iOS 未验证, 不要过度堆砌。
+# 安卓实测 Markdown: 列表/表格/代码块/行内代码/引用有效,
+# 标题/加粗/斜体无视觉效果不要依赖; iOS 未验证, 不要堆砌。
 
 _SEND_GUARD_FLAG_RE = re.compile(
     r"(?:^|\s)--(message-id|context-token|key|force|idle|cap)"
