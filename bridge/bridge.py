@@ -5596,14 +5596,11 @@ def cmd_poll():
                 except Exception as e:
                     log(f"poll: album register failed "
                         f"id={msg.get('message_id')} err={e}")
-            if is_fresh and not privacy_on and \
-                    register_pending_save(attachments):
-                try:
-                    maybe_send_save_hint(token, base, from_user,
-                                         msg.get("context_token"))
-                except Exception as e:
-                    log(f"poll: save hint failed "
-                        f"id={msg.get('message_id')} err={e}")
+            if not privacy_on:
+                # 登记待存附件供回『存』; 不再单独发「要存文件床吗」
+                # 第二条消息——可选操作已合并进附件 ack 一条里
+                # (见 maybe_send_ack), 有指令时更不提存文件床。
+                register_pending_save(attachments)
             text = extract_text(msg)
             if command in ATTACHMENT_COMMANDS and is_fresh:
                 targets = suitable_attachment_files(command)
@@ -6794,7 +6791,7 @@ def cmd_daily_stats(args):
 
 
 SAVEABLE_TYPES = ("image", "file", "video")
-SAVE_HINT_TEXT = "要存文件床吗？回『存』我就传到 public 给你直链。"
+SAVE_HINT_TEXT = "回『存』存文件床拿直链，或直接说要我怎么处理（如转 Word/PDF、总结、提取文字）。"
 SAVE_HINT_COOLDOWN_SECONDS = 45
 _last_save_hint_at = {}
 
@@ -6826,17 +6823,9 @@ def load_pending_save():
 
 
 def maybe_send_save_hint(token, base, to_user, context_token):
-    """附件登记后提示可回『存』。与 ack 独立节流 45 秒防刷屏;
-    登记本身不受节流影响, 提示被节流时回『存』照样存最新一批。"""
-    now = time.time()
-    if now - _last_save_hint_at.get(to_user, 0) < SAVE_HINT_COOLDOWN_SECONDS:
-        return
-    result = send_text_with(token, base, to_user, SAVE_HINT_TEXT,
-                            context_token, source="save-hint",
-                            timeout=10, max_attempts=2,
-                            cancel_typing=False)
-    if result.get("ok"):
-        _last_save_hint_at[to_user] = now
+    """已合并进附件 ack (一条消息带可选操作), 不再单独发送,
+    避免「文件来啦」+「要存文件床吗」连发两条。保留空实现兼容旧调用。"""
+    return None
 
 
 # ---------- 即时确认 ack (慢才发 + 文案轮换, 2026-12-12) ----------
@@ -6867,6 +6856,12 @@ ACK_VARIANTS = {
              "好嘞主人，正在看这个链接"],
     "task": ["来啦主人，我看看", "好嘞，交给我", "收到收到，正在弄",
              "嗯嗯主人，我这就去办", "好嘞，我查一下就来"],
+    # 转格式/导出等明确指令: {target} 填目标格式, 立即确认再干活
+    "convert": ["收到主人，正在转 {target}，稍等一下",
+                "好嘞，马上转 {target}，转好就发你",
+                "来啦主人，{target} 转换中，稍等"],
+    "extract": ["收到主人，正在提取，稍等一下",
+                "好嘞，马上提取，弄好就发你"],
     # 进行中长任务: {summary} 填真实进度
     "progress": ["来啦主人。{summary}，这条我也记下了。",
                  "收到。{summary}，你这条我一并处理。",
@@ -6879,39 +6874,66 @@ ACK_TASK_PHRASES = (
     "写一下", "做个", "做一下", "做一份", "生成", "翻译一下",
     "总结一下", "分析一下", "对比一下", "搜一下", "搜索一下",
     "处理一下", "弄一下", "搞一下", "改一下", "修一下", "检查一下",
-    "看看能不能",
+    "看看能不能", "分析", "总结", "翻译", "润色", "导出", "做成",
+    "改成", "换成", "压缩", "截图", "查资料", "研究一下",
 )
+# 转格式指令 (短指令也确认, 如「转 word」): 目标格式映射
+ACK_CONVERT_RE = re.compile(
+    r"(?:转|转换成|转成|导出成?|换成|改成)\s*"
+    r"(word|docx|excel|xlsx|pdf|ppt|pptx|图片|文字|文本|markdown|md|csv|zip)",
+    re.I)
+ACK_CONVERT_TARGETS = {"word": "Word", "docx": "Word", "excel": "Excel",
+                       "xlsx": "Excel", "pdf": "PDF", "ppt": "PPT",
+                       "pptx": "PPT", "图片": "图片", "文字": "文字",
+                       "文本": "文本", "markdown": "Markdown",
+                       "md": "Markdown", "csv": "CSV", "zip": "压缩包"}
+ACK_EXTRACT_PHRASES = ("转文字", "提取文字", "提取一下", "ocr", "识别文字",
+                       "识别一下")
+_ATTACHMENT_PLACEHOLDERS = {"[图片]", "[文件]", "[视频]",
+                            "[语音消息，无转文字]", ""}
+
+
+def _ack_instruction_text(record):
+    """附件消息里主人真正打的指令文字 (占位符不算指令)。"""
+    text = (record.get("text") or "").strip()
+    lines = [ln.strip() for ln in text.splitlines()
+             if ln.strip() and ln.strip() not in _ATTACHMENT_PLACEHOLDERS
+             and not ln.strip().startswith("[附件")]
+    return "\n".join(lines).strip()
 ACK_LONG_TEXT_CHARS = 80
 
 
 def ack_category(record):
-    """判定这条消息要不要发 ack, 返回类别名或 None (不发)。
-
-    优先级: 附件 > 链接 > 任务型文本。进行中长任务 (progress) 由
-    maybe_send_ack 在判定后叠加, 因为它要查 tasks.json。
-    """
+    """判定 ack 类别。优先级: 明确指令 (转格式/提取/任务词) >
+    附件 > 链接 > 长文本。附件带指令时按指令确认、不提存文件床;
+    纯附件一条合并确认 (收到+可选操作一行)。普通聊天不发。"""
+    text = _ack_instruction_text(record)
+    low = text.lower()
+    if ACK_CONVERT_RE.search(text):
+        return "convert"
+    if any(p in low for p in ACK_EXTRACT_PHRASES):
+        return "extract"
+    if text and any(p in text for p in ACK_TASK_PHRASES):
+        return "task"
     item_types = record.get("item_types") or []
     for type_id, category in ((2, "image"), (4, "file"),
                               (5, "video"), (3, "voice")):
         if type_id in item_types:
             return category
-    text = (record.get("text") or "").strip()
     if re.search(r"https?://", text):
         return "link"
     if len(text) > ACK_LONG_TEXT_CHARS:
         return "task"
-    if len(text) >= 5 and any(p in text for p in ACK_TASK_PHRASES):
-        return "task"
     return None
 
 
-def pick_ack_text(category, to_user, summary=None):
+def pick_ack_text(category, to_user, summary=None, target=None):
     """从类别文案池随机选一句, 保证不与上一次发给该用户的相同。"""
     pool = ACK_VARIANTS[category]
     choices = [t for t in pool if t != _last_ack_text.get(to_user)] or pool
     text = random.choice(choices)
     _last_ack_text[to_user] = text
-    return text.format(summary=summary) if summary else text
+    return text.format(summary=summary or "", target=target or "")
 
 
 def maybe_send_ack(token, base, to_user, record):
@@ -6920,16 +6942,29 @@ def maybe_send_ack(token, base, to_user, record):
     create_ms = record.get("create_time_ms")
     if create_ms and now * 1000 - create_ms > 5 * 60 * 1000:
         return
-    if now - _last_ack_at.get(to_user, 0) < ACK_COOLDOWN_SECONDS:
-        return
     category = ack_category(record)
+    # 明确指令 (转格式/提取/任务) 立即确认, 不被附件 ack 的
+    # 45 秒节流吞掉 (发文件后紧跟「转 word」必须马上回确认);
+    # 纯附件/链接/闲聊类仍节流防连发刷屏。
+    if category not in ("convert", "extract", "task") and \
+            now - _last_ack_at.get(to_user, 0) < ACK_COOLDOWN_SECONDS:
+        return
     # 优化 2: 有登记中的长任务时带真实进度 (普通聊天也发, 让主人
     # 知道任务还在跑); 没有长任务且非慢类消息则不发 ack。
     summary = active_task_summary(exclude_message_id=record.get("message_id"))
-    if summary:
+    if category in ("convert", "extract", "task"):
+        # 指令优先: 直接确认正在执行, 不叠加进度/存文件床话术
+        m = ACK_CONVERT_RE.search(_ack_instruction_text(record))
+        target = ACK_CONVERT_TARGETS.get(m.group(1).lower()) if m else None
+        ack_text = pick_ack_text(category, to_user, target=target)
+    elif summary:
         ack_text = pick_ack_text("progress", to_user, summary=summary)
     elif category:
         ack_text = pick_ack_text(category, to_user)
+        if category in ("image", "file", "video"):
+            # 无指令附件: 一条合并确认, 可选操作只占一行,
+            # 不再另发「要存文件床吗」第二条
+            ack_text = ack_text + "\n" + SAVE_HINT_TEXT
     else:
         return
     result = send_text_with(token, base, to_user, ack_text,
