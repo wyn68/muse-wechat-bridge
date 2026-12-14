@@ -453,6 +453,7 @@ LAST_CONTEXTS_FILE = os.path.join(HERE, "last-contexts.json")
 PENDING_CONFIRM_FILE = os.path.join(HERE, "pending-confirmations.json")
 APPROVAL_REMINDERS_FILE = os.path.join(HERE, "approval-reminders.json")
 CONFIRMATIONS_FILE = os.path.join(HERE, "confirmations.json")
+REPLY_QUOTA_FILE = os.path.join(HERE, "reply-quota.json")
 FILE_INDEX_MAX = 500
 BACKLOG_ALERT_SECONDS = 300  # 未处理超 5 分钟且无活跃认领=Agent 积压
 DELIVERY_ECHO_TIMEOUT_SECONDS = 120
@@ -554,6 +555,10 @@ def save_last_context(from_user, context_token, message_id=None,
         "saved_at": int(saved_at or time.time()),
     }
     save_json(LAST_CONTEXT_FILE, entry, mode=0o600)
+    # 新入站消息刷新回复配额 (补种旧存档 saved_at 为旧时间时不重置,
+    # 防把已计数上下文清零绕过上限)
+    if message_id and int(time.time()) - entry["saved_at"] < 600:
+        reply_quota_reset(context_token, message_id)
     # 8: per-sender 存档, proactive-send --to 按发送者选目标
     try:
         archive = load_json(LAST_CONTEXTS_FILE) or {}
@@ -753,6 +758,140 @@ def _locked_json(path, default, fn):
         return result
     finally:
         os.close(fd)
+
+
+# ---------- iLink 单条入站回复配额保护 (2026-12-14 借鉴教程) ----------
+# 教程称每条用户消息最多回 10 条, 第 11 条 ret=-2 prepare failed。
+# 本地按 context_token 哈希计数同一入站上下文的出站条数 (不存 token
+# 原文): 非必要系统消息 (ack/心跳/审批提醒/积压说明/进度) 计数>=7
+# 时抑制让位正式回复; 正式回复到 10 停下并记 last_blocked 供 health/
+# 主聊天说明, 等主人新消息 (save_last_context 新 message_id) 刷新。
+# 主动推送 (proactive, 无入站上下文) 豁免不误伤; 心跳/审批/提醒等
+# 经 proactive 通道但带明确 source 的按其类别计数。
+REPLY_QUOTA_LIMIT = 10
+REPLY_QUOTA_NONESSENTIAL_AT = 7
+REPLY_QUOTA_NONESSENTIAL_SOURCES = {
+    "ack", "heartbeat", "approval-remind", "backlog", "task-progress",
+    "confirm-expire", "alert", "minutes",
+}
+REPLY_QUOTA_EXEMPT_SOURCES = {"proactive", "proactive-notoken",
+                              "bind-welcome"}
+
+
+def _reply_quota_key(context_token):
+    if not context_token:
+        return None
+    return hashlib.sha256(str(context_token).encode()).hexdigest()[:16]
+
+
+def _reply_quota_locked(fn):
+    return _locked_json(REPLY_QUOTA_FILE, {"contexts": {}}, fn)
+
+
+def reply_quota_reset(context_token, message_id=None):
+    """新入站消息刷新配额: 同 token 复用时清零计数。"""
+    key = _reply_quota_key(context_token)
+    if not key:
+        return
+    def fn(data):
+        ctxs = data.setdefault("contexts", {})
+        old = ctxs.get(key) or {}
+        if message_id and str(old.get("inbound_id")) == str(message_id):
+            return False, False
+        ctxs[key] = {"count": 0, "inbound_id": str(message_id) if message_id else None,
+                     "updated_at": int(time.time()), "last_blocked_at": None,
+                     "last_blocked_source": None}
+        # 只保留最近 20 个上下文防文件膨胀
+        if len(ctxs) > 20:
+            for k in sorted(ctxs, key=lambda k: ctxs[k].get("updated_at") or 0)[:-20]:
+                ctxs.pop(k, None)
+        return True, True
+    try:
+        _reply_quota_locked(fn)
+    except Exception as e:
+        log(f"reply-quota: reset failed err={e}")
+
+
+def reply_quota_reserve(context_token, source):
+    """发送前预留一条配额。返回 (allowed, count, reason)。
+    豁免/无 token 直接放行不计数; 失败时调用方 refund。"""
+    if source in REPLY_QUOTA_EXEMPT_SOURCES:
+        return True, None, "exempt"
+    key = _reply_quota_key(context_token)
+    if not key:
+        return True, None, "no_context"
+    nonessential = source in REPLY_QUOTA_NONESSENTIAL_SOURCES
+    def fn(data):
+        ctxs = data.setdefault("contexts", {})
+        ent = ctxs.setdefault(key, {"count": 0, "updated_at": int(time.time())})
+        count = int(ent.get("count") or 0)
+        limit = (REPLY_QUOTA_NONESSENTIAL_AT if nonessential
+                 else REPLY_QUOTA_LIMIT)
+        if count >= limit:
+            ent["last_blocked_at"] = int(time.time())
+            ent["last_blocked_source"] = source
+            ent["updated_at"] = int(time.time())
+            return (False, count, "nonessential_suppressed" if nonessential
+                    else "quota_exhausted"), True
+        ent["count"] = count + 1
+        ent["updated_at"] = int(time.time())
+        return (True, count + 1, "ok"), True
+    try:
+        return _reply_quota_locked(fn)
+    except Exception as e:
+        log(f"reply-quota: reserve failed err={e}, allowing send")
+        return True, None, "error_allow"
+
+
+def reply_quota_refund(context_token, source):
+    if source in REPLY_QUOTA_EXEMPT_SOURCES:
+        return
+    key = _reply_quota_key(context_token)
+    if not key:
+        return
+    def fn(data):
+        ent = (data.get("contexts") or {}).get(key)
+        if ent and int(ent.get("count") or 0) > 0:
+            ent["count"] = int(ent["count"]) - 1
+            ent["updated_at"] = int(time.time())
+            return True, True
+        return False, False
+    try:
+        _reply_quota_locked(fn)
+    except Exception:
+        pass
+
+
+def reply_quota_remaining(context_token, source="send"):
+    if source in REPLY_QUOTA_EXEMPT_SOURCES:
+        return None
+    key = _reply_quota_key(context_token)
+    if not key:
+        return None
+    data = load_json(REPLY_QUOTA_FILE) or {}
+    ent = (data.get("contexts") or {}).get(key) or {}
+    return max(0, REPLY_QUOTA_LIMIT - int(ent.get("count") or 0))
+
+
+def reply_quota_summary(now=None):
+    now = now or time.time()
+    data = load_json(REPLY_QUOTA_FILE) or {}
+    ctxs = data.get("contexts") or {}
+    if not ctxs:
+        return {"limit": REPLY_QUOTA_LIMIT, "contexts": 0,
+                "max_count": 0, "last_blocked_at": None,
+                "blocked_recently": False}
+    latest = max(ctxs.values(), key=lambda e: e.get("updated_at") or 0)
+    blocked = [e.get("last_blocked_at") for e in ctxs.values()
+               if e.get("last_blocked_at")]
+    last_blocked = max(blocked) if blocked else None
+    return {"limit": REPLY_QUOTA_LIMIT, "contexts": len(ctxs),
+            "max_count": max(int(e.get("count") or 0) for e in ctxs.values()),
+            "latest_count": int(latest.get("count") or 0),
+            "last_blocked_at": last_blocked,
+            "blocked_recently": bool(last_blocked
+                                     and now - last_blocked < 3600)}
+
 
 
 def dead_letter_add(kind="text", source="send", reason="send_failed",
@@ -1328,8 +1467,11 @@ def agent_backlog_info(now=None):
                     active_claim = True
                     break
     return {
+        # 2026-12-14: 活跃认领只抑制 5-10 分钟窗口; 超 10 分钟仍未处理
+        # 说明认领者已死/被拦截, 必须告警 (今早积压被 active_claim 抑制漏报)
         "backlog": bool(oldest_wait > BACKLOG_ALERT_SECONDS
-                        and not active_claim),
+                        and (not active_claim
+                             or oldest_wait > 2 * BACKLOG_ALERT_SECONDS)),
         "unprocessed": len(unprocessed),
         "oldest_wait_seconds": oldest_wait,
         "active_claim": active_claim,
@@ -2137,7 +2279,7 @@ def _evaluate_alerts(now=None, health=None, dispatch=True,
 def _alert_notify_proactive(text, urgent=False):
     """告警优先主动推微信。夜间非紧急由状态机已拦截;
     urgent 时 --force 越过安静检查。失败如实返回 False 不重试。"""
-    result = _proactive_send_core(text, force=urgent)
+    result = _proactive_send_core(text, force=urgent, source="alert")
     return bool(result.get("ok"))
 
 
@@ -2818,7 +2960,7 @@ def task_update(message_id, progress, percent=None, stage=None,
     if _recent_same_matter(task.get("description", ""), now, 120):
         task["_notify"] = {"sent": False, "reason": "recent_same_matter"}
         return task
-    result = _proactive_send_core(text)
+    result = _proactive_send_core(text, source="task-progress")
     def mark(tasks):
         t = tasks.get(str(message_id))
         if t and result.get("ok"):
@@ -2913,7 +3055,7 @@ def maybe_task_heartbeats(now=None, send_fn=None):
         privacy = privacy_mode_on()
     except Exception:
         privacy = False
-    send = send_fn or (lambda text: _proactive_send_core(text))
+    send = send_fn or (lambda text: _proactive_send_core(text, source="heartbeat"))
     results = []
     for task in due[:TASK_HEARTBEAT_MAX_PER_SWEEP]:
         mid = str(task.get("message_id"))
@@ -3882,6 +4024,11 @@ def collect_health(now=None, with_probe=False):
             mem_age is None or mem_age > 8 * 86400):
         flag(1, f"记忆整理待办 {mem['pending_consolidation']} 条"
                 "且超过 8 天未整理 (见 MEMORY_POLICY.md)")
+    _rq = reply_quota_summary(now)
+    if _rq.get("blocked_recently") and \
+            _rq.get("max_count", 0) >= REPLY_QUOTA_LIMIT:
+        flag(1, "iLink 回复配额已到上限 (单条入站最多回 10 条), "
+                "已停发等主人新消息刷新")
     media_stats = _dir_stats(MEDIA_DIR)
     media_max = _media_max_bytes()
 
@@ -3925,6 +4072,7 @@ def collect_health(now=None, with_probe=False):
         "dead_letter": dead_letter_summary(),
         "approval_reminder": approval_reminder_summary(now),
         "confirmations": confirmations_summary(now),
+        "reply_quota": reply_quota_summary(now),
         "task_heartbeat": task_heartbeat_summary(now),
         "link_cache": link_cache_summary(now),
         "quota_cache": quota_freshness(now),
@@ -5775,6 +5923,10 @@ def cmd_poll():
             except Exception as e:
                 log(f"dead-letter: backlog sweep failed err={e}")
             try:
+                claim_release_stale()  # 认领超时释放+积压主动说明
+            except Exception as e:
+                log(f"claim: stale release failed err={e}")
+            try:
                 evaluate_alerts()  # 积压/防抖告警, 状态机防刷屏
             except Exception as e:
                 log(f"alert: periodic evaluate failed err={e}")
@@ -6355,6 +6507,20 @@ def send_item(token, base, to_user, item, context_token, timeout=20,
                 "_client_id": client_id, "_ledger_duplicate": True,
                 "_server_message_id":
                     ledger_entry.get("server_message_id")}
+    # iLink 回复配额: 预留一条, 明确失败退还, 结果不明 (ambiguous/
+    # silent_drop) 保留计数防超发。到限不发, 返回 _quota_blocked
+    # 由调用方如实汇报 (health reply_quota.last_blocked 供主聊天说明)。
+    quota_allowed, quota_count, quota_reason = reply_quota_reserve(
+        context_token, source)
+    if not quota_allowed:
+        ledger_finish(ledger_key, "failed",
+                      error=f"reply_quota:{quota_reason}")
+        log(f"send: reply quota blocked source={source} kind={kind} "
+            f"count={quota_count} reason={quota_reason}")
+        return {"ret": 0, "errcode": 0, "_attempts": 0,
+                "_client_id": client_id, "_quota_blocked": True,
+                "_quota_reason": quota_reason,
+                "_quota_count": quota_count}
     body = {
         "msg": {
             "from_user_id": "",
@@ -6375,6 +6541,7 @@ def send_item(token, base, to_user, item, context_token, timeout=20,
                              timeout=timeout)
         except urllib.error.HTTPError as e:
             if 400 <= e.code < 500:
+                reply_quota_refund(context_token, source)
                 ledger_finish(ledger_key, "failed",
                               error=f"HTTP {e.code}")
                 raise
@@ -6428,6 +6595,7 @@ def send_item(token, base, to_user, item, context_token, timeout=20,
                 # 无意义, 直接返回 (proactive 会去 token 重试一次)
                 resp["_attempts"] = attempt
                 resp["_client_id"] = client_id
+                reply_quota_refund(context_token, source)
                 ledger_finish(ledger_key, "failed",
                               error=f"ret={ret} errcode={errcode} "
                                     f"errmsg={resp.get('errmsg')}")
@@ -6436,6 +6604,7 @@ def send_item(token, base, to_user, item, context_token, timeout=20,
                 f"errmsg={resp.get('errmsg')}, retrying")
         else:
             if attempt == max_attempts:
+                reply_quota_refund(context_token, source)
                 ledger_finish(ledger_key, "unknown",
                               error=str(last_exc))
                 raise last_exc
@@ -6473,6 +6642,19 @@ def send_text_with(token, base, to_user, text, context_token, source="send",
         if notice:
             text = disconnect_notice_text(notice) + "\n" + text
     chunks = split_text_chunks(text)
+    # 配额接近上限时合并分段: 剩余条数不足以容纳原分段时放大单段
+    # 重切, 仍超则尾段合并, 保证正式回复尽量一条不丢地发完。
+    _remaining = reply_quota_remaining(context_token, source)
+    if _remaining is not None and 0 < _remaining < len(chunks):
+        import math as _math
+        chunks = split_text_chunks(
+            text, soft_limit=max(CHUNK_SOFT_LIMIT,
+                                 _math.ceil(len(text) / _remaining) + 20))
+        if len(chunks) > _remaining:
+            chunks = (chunks[:_remaining - 1]
+                      + ["\n\n".join(chunks[_remaining - 1:])])
+        log(f"send: reply quota merge source={source} "
+            f"remaining={_remaining} chunks={len(chunks)}")
     total_attempts = 0
     server_message_ids = []
     for idx, chunk in enumerate(chunks):
@@ -6505,6 +6687,26 @@ def send_text_with(token, base, to_user, text, context_token, source="send",
         total_attempts += resp.get("_attempts", 1)
         if resp.get("_server_message_id"):
             server_message_ids.append(resp["_server_message_id"])
+        if resp.get("_quota_blocked"):
+            error = (f"reply_quota_blocked:{resp.get('_quota_reason')} "
+                     f"count={resp.get('_quota_count')}/{REPLY_QUOTA_LIMIT}")
+            record_outbox("text", False, text=text, source=source,
+                          context_token=context_token,
+                          attempts=total_attempts, error=error,
+                          extra={"chunks_sent": idx,
+                                 "chunks_total": len(chunks),
+                                 "quota_blocked": True,
+                                 "server_message_ids": server_message_ids})
+            if notice and idx == 0:
+                restore_disconnect_notice(notice)
+            # 到限不入死信自动重放 (等主人新消息刷新配额后再发);
+            # health reply_quota 暴露 last_blocked 供主聊天说明
+            return {"ok": False, "quota_blocked": True,
+                    "quota_reason": resp.get("_quota_reason"),
+                    "quota_count": resp.get("_quota_count"),
+                    "error": error, "attempts": total_attempts,
+                    "chunks_sent": idx,
+                    "server_message_ids": server_message_ids}
         if resp.get("_silent_drop"):
             error = "silent_drop: ret=0 but no message_id (服务端静默丢弃)"
             record_outbox("text", False, text=text, source=source,
@@ -7588,7 +7790,7 @@ def maybe_push_due_reminders(state, now=None, send_fn=None):
     时段也照推 (force 越过安静检查)。返回本次推送结果列表。
     """
     now_ts = now or time.time()
-    send = send_fn or (lambda text: _proactive_send_core(text, force=True))
+    send = send_fn or (lambda text: _proactive_send_core(text, force=True, source="reminder"))
     results = []
     for item in remind_due_list(now=now_ts):
         rid = item.get("id")
@@ -9324,15 +9526,25 @@ TTS_BIN = os.environ.get("BRIDGE_TTS_BIN", "/opt/hatch/bin/tts")  # Muse 环境�
 TTS_VOICE = os.environ.get("BRIDGE_TTS_VOICE", "")  # 留空用 TTS 默认音色; 可填平台音色 id
 TTS_SPEED = os.environ.get("BRIDGE_TTS_SPEED", "100")
 
-# 优化 6: 大文件自动降级文件床。微信 CDN 对 1 MiB 以上文件实测常报 500
-# (GIF 图片/文件两种方式都失败过), 与其先失败重试半天再人工改文件床,
-# 不如超过阈值直接传文件床 public 目录发直链; 小文件直发上传失败时
-# 也自动降级。语音气泡不降级 (speak 发的是 mp3 文件, 长语音超阈值
-# 会变成直链, 能稳定送达)。
-LARGE_FILE_BYTES = 1024 * 1024
-# helper 约定: <helper> <文件> --folder public --expire forever, 输出 JSON 含 src/url。
+# 优化 6: 大文件自动降级文件床。2026-12-14 实测 iLink CDN 上传上限
+# 约 1.15-1.27 MB: 1.15 MB 图片上传成功 (61 秒), 1.27/1.43/1.86 MB
+# 图片与 1.46/2.99 MB 视频均 CDN HTTP 500 (换 media_type=file、
+# no_need_thumb=False 同样 500, mid_size/video_size 已带密文大小)。
+# 教程称能发 >1 MB 图/视频不成立 (或其文件实际压缩后未超限)。
+# 阈值放宽到 1.1 MiB; 超阈值图片先自动压缩到阈值内直发, 短视频
+# 尝试转码压缩直发, 压不下再传文件床 public 发直链; 小文件直发
+# 上传失败也自动降级。语音不降级。
+LARGE_FILE_BYTES = 1100 * 1024
+# helper 约定: <helper> <文件> --folder <目录> --expire <1d|forever>
+# [--channel <渠道>], 输出 JSON 含 src/url。可选配置 (环境变量):
+# BRIDGE_FILEBED_HELPER 上传 helper 路径 (未配则文件床降级不可用);
+# BRIDGE_FILEBED_FOLDER 默认目录 (默认 public, 可设自有目录名);
+# BRIDGE_FILEBED_CHANNEL 默认渠道 (如 telegram/cfr2, 留空走服务端默认);
+# BRIDGE_FILEBED_BASE_URL 直链域名前缀。
 IMGBED_UPLOAD = os.path.expanduser(os.environ.get("BRIDGE_FILEBED_HELPER", ""))
 IMGBED_BASE_URL = os.environ.get("BRIDGE_FILEBED_BASE_URL", "").rstrip("/")
+IMGBED_FOLDER = os.environ.get("BRIDGE_FILEBED_FOLDER", "public")
+IMGBED_CHANNEL = os.environ.get("BRIDGE_FILEBED_CHANNEL", "")
 
 
 def detect_media_kind(path):
@@ -9481,13 +9693,98 @@ def upload_media(token, base, to_user, path, kind):
     raise ValueError(f"CDN upload failed after retries: {last_err}")
 
 
-def upload_to_filebed(path):
-    """把文件传到文件床 public 目录 (永久), 返回直链 URL。失败抛 ValueError。"""
+def compress_image_for_wechat(path, max_bytes=None):
+    """大图压缩到 CDN 上限内 (JPEG, 逐步降质量/尺寸)。成功返回临时
+    路径, 失败/压不下返回 None。GIF 动图不压 (会丢动画) 走文件床。"""
+    # CDN 上传越接近 1 MB 越易 500/超时 (实测不稳定), 压缩目标
+    # 压到 600 KiB 提高直发成功率
+    max_bytes = max_bytes or min(LARGE_FILE_BYTES, 600 * 1024)
+    if os.path.splitext(path)[1].lower() == ".gif":
+        return None
+    try:
+        from PIL import Image
+        img = Image.open(path)
+        img.load()
+        if getattr(img, "is_animated", False):
+            return None
+        img = img.convert("RGB")
+    except Exception as e:
+        log(f"send-media: compress image open failed err={e}")
+        return None
+    os.makedirs(MEDIA_DIR, mode=0o700, exist_ok=True)
+    out = os.path.join(
+        MEDIA_DIR,
+        f"compressed-{int(time.time() * 1000)}-{secrets.token_hex(3)}.jpg")
+    cur = img
+    for _round in range(6):
+        for quality in (88, 80, 72, 64, 55):
+            try:
+                cur.save(out, "JPEG", quality=quality, optimize=True)
+            except Exception as e:
+                log(f"send-media: compress image save failed err={e}")
+                return None
+            if os.path.getsize(out) <= max_bytes:
+                log(f"send-media: image compressed {os.path.getsize(path)}"
+                    f"->{os.path.getsize(out)} quality={quality} "
+                    f"size={cur.size}")
+                return out
+        w, h = cur.size
+        if max(w, h) <= 800:
+            break
+        cur = cur.resize((int(w * 0.8), int(h * 0.8)))
+    return None
+
+
+def compress_video_for_wechat(path, max_bytes=None):
+    """短视频转码压缩到 CDN 上限内。时长 >60 秒或压不下返回 None
+    走文件床 (长视频压到 1.1 MiB 画质不可用)。"""
+    max_bytes = max_bytes or min(LARGE_FILE_BYTES, 600 * 1024)
+    duration, _sr = probe_audio(path)
+    if not duration or duration > 60:
+        return None
+    if not shutil.which("ffmpeg"):
+        return None
+    os.makedirs(MEDIA_DIR, mode=0o700, exist_ok=True)
+    out = os.path.join(
+        MEDIA_DIR,
+        f"compressed-{int(time.time() * 1000)}-{secrets.token_hex(3)}.mp4")
+    # 按目标大小反推码率 (留 10% 余量, 音频 64k)
+    target_kbps = max(120, int(max_bytes * 8 * 0.9 / duration / 1000))
+    for scale, kbps in (("1280:-2", target_kbps),
+                        ("960:-2", int(target_kbps * 0.85)),
+                        ("640:-2", int(target_kbps * 0.7))):
+        proc = subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", path,
+             "-vf", f"scale='min({scale.split(':')[0]},iw)':-2",
+             "-c:v", "libx264", "-pix_fmt", "yuv420p",
+             "-b:v", f"{max(80, kbps - 64)}k",
+             "-maxrate", f"{max(80, kbps - 64)}k",
+             "-bufsize", f"{max(160, (kbps - 64) * 2)}k",
+             "-c:a", "aac", "-b:a", "64k",
+             "-movflags", "+faststart", out],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
+        if proc.returncode == 0 and os.path.isfile(out) \
+                and 0 < os.path.getsize(out) <= max_bytes:
+            log(f"send-media: video compressed {os.path.getsize(path)}"
+                f"->{os.path.getsize(out)} duration={duration:.1f}s")
+            return out
+    return None
+
+
+
+def upload_to_filebed(path, temporary=False):
+    """把文件传到文件床默认目录, 返回直链 URL。失败抛 ValueError。
+    temporary=True (测试/临时文件) expire=1d 默认一天过期自动失效;
+    正式文件 forever。目录/渠道由 BRIDGE_FILEBED_FOLDER/CHANNEL 配置。"""
     if not IMGBED_UPLOAD or not os.path.isfile(IMGBED_UPLOAD):
         raise ValueError("filebed not configured (optional: set BRIDGE_FILEBED_HELPER)")
+    cmd = [sys.executable, IMGBED_UPLOAD, path,
+           "--folder", IMGBED_FOLDER,
+           "--expire", "1d" if temporary else "forever"]
+    if IMGBED_CHANNEL:
+        cmd += ["--channel", IMGBED_CHANNEL]
     proc = subprocess.run(
-        [sys.executable, IMGBED_UPLOAD, path,
-         "--folder", "public", "--expire", "forever"],
+        cmd,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
     out = proc.stdout.decode("utf-8", "replace").strip()
     if proc.returncode != 0:
@@ -9577,6 +9874,13 @@ def send_media(context_token, path, kind=None, caption=None, transcript=None,
     to_user = resolve_to_user(context_token, c.get("ilink_user_id"))
     kind = kind or detect_media_kind(path)
     filebed_error = None
+    if kind in ("image", "video") \
+            and os.path.getsize(path) > 600 * 1024:
+        # 超 CDN 上限先压缩直发 (图片/短视频), 压不下再降级文件床
+        compressed = (compress_image_for_wechat(path) if kind == "image"
+                      else compress_video_for_wechat(path))
+        if compressed:
+            path = compressed
     if kind != "voice" and os.path.getsize(path) > LARGE_FILE_BYTES:
         # 优化 6: 大文件直接降级文件床发直链, 不先撞微信 CDN 的 500。
         # 文件床上传本身失败时再回退微信直发, 两条路都试过才算失败。
@@ -9668,6 +9972,16 @@ def send_media(context_token, path, kind=None, caption=None, transcript=None,
         return {"ok": False, "error": str(e)[:300],
                 "attempts": SEND_MAX_ATTEMPTS}
     attempts = resp.get("_attempts", 1)
+    if resp.get("_quota_blocked"):
+        error = (f"reply_quota_blocked:{resp.get('_quota_reason')} "
+                 f"count={resp.get('_quota_count')}/{REPLY_QUOTA_LIMIT}")
+        record_outbox(kind, False, text=record_text, path=path,
+                      size=rawsize, source=source,
+                      context_token=context_token, attempts=attempts,
+                      error=error, extra={"quota_blocked": True})
+        return {"ok": False, "quota_blocked": True,
+                "quota_reason": resp.get("_quota_reason"),
+                "error": error, "attempts": attempts}
     if resp.get("_silent_drop"):
         error = "silent_drop: ret=0 but no message_id (服务端静默丢弃)"
         dead_letter_add(kind=kind, source=source, reason="silent_drop",
@@ -9842,7 +10156,7 @@ def cmd_speak(context_token, text):
     return 0 if result.get("ok") else 1
 
 
-def _proactive_send_core(text, force=False, to_sender=None):
+def _proactive_send_core(text, force=False, to_sender=None, source="proactive"):
     """主动推送: 用存下的最新 context_token 发文本, 无需主人先发。
     仅重要事项克制使用 (绑定失效/长任务完成/任务失败等);
     夜间安静时段非紧急不推由调用方判断, --force 可越过安静检查。
@@ -9872,7 +10186,7 @@ def _proactive_send_core(text, force=False, to_sender=None):
     age = int(time.time()) - int(ctx.get("saved_at") or 0)
     result = send_text_with(c["bot_token"], api_base(c),
                             ctx["from_user_id"], text,
-                            ctx["context_token"], source="proactive",
+                            ctx["context_token"], source=source,
                             cancel_typing=False)
     if is_context_token_failure(result):
         # 借鉴 muse-vx-ilink: context_token 失效明确签名时去掉
@@ -9881,7 +10195,8 @@ def _proactive_send_core(text, force=False, to_sender=None):
             "retrying once without context_token")
         retry = send_text_with(c["bot_token"], api_base(c),
                                ctx["from_user_id"], text, "",
-                               source="proactive-notoken",
+                               source=("proactive-notoken"
+                                       if source == "proactive" else source),
                                cancel_typing=False)
         retry["retried_without_context_token"] = True
         retry["first_attempt_error"] = (
@@ -10016,7 +10331,8 @@ def approval_remind(summary, send_fn=None, now=None):
             "点完不用告诉我，我会自动继续。")
     if quiet:
         text += "\n（夜间也提醒，是因为你正在等这件事。）"
-    send = send_fn or (lambda s: _proactive_send_core(s, force=True))
+    send = send_fn or (lambda s: _proactive_send_core(
+        s, force=True, source="approval-remind"))
     result = dict(send(text) or {})
     if result.get("ok"):
         items = [r for r in items
@@ -10230,13 +10546,13 @@ def _confirm_wake_worker(entry, sender_id=None):
                  f"（确认 id={entry['id']}，类型={entry.get('kind')}）。\n"
                  f"事项: {entry.get('summary')}\n"
                  + (f"细节: {detail}\n" if detail else "")
-                 + "请立即执行，只执行一次（防重复副作用: 先核对"
-                   "是否已办过）；办完在微信汇报结果，并运行 "
-                   f"bridge.py confirm-done {entry['id']} 标记已执行；"
-                   "执行失败如实汇报，不要自行重试敏感动作。"),
+                 + "处理说明: 只执行一次 (先核对是否已办过防重复); "
+                   "办完微信汇报并标记 confirm-done "
+                   f"{entry['id']}; 失败如实汇报不自行重试敏感动作。"),
         "context_token": ctx.get("context_token"),
         "received_at": round(time.time(), 3),
         "worker_command": "确认中转",
+        "source": "bridge_synthetic",
         "confirm_id": entry["id"],
     }
     if entry.get("privacy"):
@@ -10678,8 +10994,8 @@ def cmd_task(action, args):
     return 0
 
 
-CLAIM_STALE_SECONDS = 600  # 认领超过 10 分钟视为失效可接管 (原 worker 可能已死)
-QUEUE_WAIT_SECONDS = 900   # 单线排队: 等上一批普通回复完成的最长等待, 超时放行防消息滞留
+CLAIM_STALE_SECONDS = 300  # 认领超过 5 分钟视为失效可接管 (2026-12-14: 安全拦截后 worker 静默退出, 600s 占批次太久)
+QUEUE_WAIT_SECONDS = 240   # 单线排队最长等待 (2026-12-14: 900s 会让重唤醒 worker 一起堵死)
 
 
 def claim_ids(ids):
@@ -10970,6 +11286,94 @@ def _claim_precheck():
         return {"error": str(e)}
 
 
+# ---------- claim 输出脱敏 (2026-12-14 可靠性升级) ----------
+# 根因: claim-pending 原样输出 inbox 记录, 含 context_token (长 base64
+# 凭证形态) 与 from_user_id, 多次触发系统安全检查, worker 静默退出、
+# 认领占批次、消息积压漏回。修复: 输出只给脱敏结构, 回复用
+# reply:<message_id> 引用, bridge 内部解析 token, 永不进 worker 上下文。
+
+def _public_message(rec):
+    """inbox 记录 -> worker 可见脱敏版 (去 context_token/from_user_id)。"""
+    out = {k: v for k, v in rec.items()
+           if k not in ("context_token", "from_user_id")}
+    mid = str(rec.get("message_id") or "")
+    out["reply_ref"] = f"reply:{mid}" if mid else "reply:latest"
+    out["source"] = ("bridge_synthetic" if rec.get("worker_command")
+                     or mid.startswith(("confirm-", "retry-"))
+                     else "wechat_user")
+    return out
+
+
+def resolve_reply_ref(arg):
+    """send/typing/媒体的第一个参数解析: reply:<message_id> 从 inbox
+    内部查 context_token; reply:latest/空 用最近存档; 旧式原始 token
+    仍兼容 (存量调用)。查不到回退最近存档, 再不行返回原样。"""
+    if not arg or arg == "reply:latest":
+        ctx = load_last_context() or {}
+        return ctx.get("context_token") or arg
+    if isinstance(arg, str) and arg.startswith("reply:"):
+        mid = arg[len("reply:"):]
+        for rec in reversed(_inbox_records()):
+            if str(rec.get("message_id")) == mid and rec.get("context_token"):
+                return rec["context_token"]
+        ctx = load_last_context() or {}
+        return ctx.get("context_token") or arg
+    return arg
+
+
+def claim_release_stale(now=None):
+    """poll 自愈清扫: 认领超 CLAIM_STALE_SECONDS 且未 processed 的,
+    释放认领目录+活跃批次, 让 hook 重唤醒 (180s) 的新 worker 能接管;
+    积压超 5 分钟主动推微信一句说明 (同批只推一次, 状态存 alert-state
+    旁的 backlog-notice.json)。返回释放条数。"""
+    now = now or time.time()
+    processed = _processed_ids()
+    released = []
+    unprocessed = []
+    for rec in _inbox_records():
+        mid = str(rec.get("message_id") or "")
+        if not mid or mid in processed:
+            continue
+        unprocessed.append(rec)
+        claim = os.path.join(CLAIMS_DIR, mid)
+        try:
+            if now - os.path.getmtime(claim) > CLAIM_STALE_SECONDS:
+                os.rmdir(claim)
+                released.append(mid)
+        except OSError:
+            pass
+    if released:
+        try:
+            _active_batch_release(released)
+        except Exception:
+            pass
+        log(f"claim: released {len(released)} stale claims for rewake")
+    # 积压超 5 分钟主动说明 (夜间抑制, 同批指纹只推一次)
+    if unprocessed:
+        oldest = min((r.get("received_at") or now) for r in unprocessed)
+        if now - oldest > BACKLOG_ALERT_SECONDS and not is_quiet_now():
+            import hashlib as _hl
+            fp = _hl.sha256(",".join(sorted(
+                str(r.get("message_id")) for r in unprocessed)
+            ).encode()).hexdigest()[:16]
+            notice_file = os.path.join(HERE, "backlog-notice.json")
+            state = load_json(notice_file) or {}
+            if state.get("fingerprint") != fp:
+                try:
+                    r = proactive_send(
+                        f"主人，微信有 {len(unprocessed)} 条消息处理卡住了，"
+                        "我正在自动恢复重试，不用你提醒；恢复后马上回复。",
+                        source="backlog-notice")
+                    if r.get("ok"):
+                        save_json(notice_file,
+                                  {"fingerprint": fp, "at": int(now)},
+                                  mode=0o600)
+                except Exception as e:
+                    log(f"backlog notice failed err={e}")
+    return len(released)
+
+
+
 def claim_pending(settle_seconds=SETTLE_SECONDS, max_wait=SETTLE_MAX_WAIT,
                   unfinished_seconds=SETTLE_UNFINISHED_SECONDS,
                   queue_wait=QUEUE_WAIT_SECONDS):
@@ -11022,7 +11426,10 @@ def claim_pending(settle_seconds=SETTLE_SECONDS, max_wait=SETTLE_MAX_WAIT,
             _active = task_list()
         except Exception:
             _active = []
-        return {"claimed": claimed, "messages": messages,
+        return {"claimed": claimed,
+                "messages": [_public_message(m) for m in messages],
+                "reply_hint": "回复用 bridge.py send reply:<最新message_id> - "
+                              "(--message-id 带全部认领id); 不要读 inbox 原文",
                 "active_tasks": _active,
                 "supplements_unread": [
                     {"task_message_id": t.get("message_id"),
@@ -11180,6 +11587,17 @@ def main():
         return cmd_claim(sys.argv[2:])
     if cmd == "claim-pending":
         return cmd_claim_pending(sys.argv[2:])
+    if cmd == "mark-processed":
+        # 主聊天补办微信事项后回写标记, 防积压/重复回复 (2026-12-14)
+        ids = [a for a in sys.argv[2:] if a.strip()]
+        for mid in ids:
+            mark_processed(mid)
+        try:
+            _active_batch_release(ids)
+        except Exception:
+            pass
+        print(json.dumps({"ok": True, "marked": ids}, ensure_ascii=False))
+        return 0
     if cmd in ("task-start", "task-update", "task-done", "task-list",
                "task-fail", "task-cancel", "task-status",
                "task-check-cancel", "task-supplements",
@@ -11193,16 +11611,16 @@ def main():
         return cmd_poll()
     if cmd == "send":
         args, mids = _extract_message_ids(sys.argv[2:])
-        return cmd_send(args[0], " ".join(args[1:]) if len(args) > 1 else "-", message_ids=mids)
+        return cmd_send(resolve_reply_ref(args[0]), " ".join(args[1:]) if len(args) > 1 else "-", message_ids=mids)
     if cmd == "typing":
-        return cmd_typing(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "")
+        return cmd_typing(resolve_reply_ref(sys.argv[2]), sys.argv[3] if len(sys.argv) > 3 else "")
     if cmd in ("send-image", "send-file", "send-video", "send-voice", "send-media"):
         kind = {"send-image": "image", "send-file": "file",
                 "send-video": "video", "send-voice": "voice"}.get(cmd)
         caption = " ".join(sys.argv[4:]) if len(sys.argv) > 4 else ""
-        return cmd_send_media(sys.argv[2], sys.argv[3], caption, kind=kind)
+        return cmd_send_media(resolve_reply_ref(sys.argv[2]), sys.argv[3], caption, kind=kind)
     if cmd == "speak":
-        return cmd_speak(sys.argv[2],
+        return cmd_speak(resolve_reply_ref(sys.argv[2]),
                          " ".join(sys.argv[3:]) if len(sys.argv) > 3 else "-")
     if cmd == "analyze":
         return cmd_analyze(sys.argv[2])

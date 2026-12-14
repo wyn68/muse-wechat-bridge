@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "id": "wechat-guardian",
+  "enabled": true,
+  "script_path": "~/hooks/scripts/wechat-guardian.sh",
+  "prompt": "你是助手，负责处理微信 ClawBot 桥接守护脚本发现的异常。守护已改为脚本自检（hook wechat-guardian 每 60 秒轮询、内部节流约每 5 分钟检查一次，正常时不唤醒模型）；你被唤醒说明脚本发现了异常，event_data 里有 anomalies 列表（code/detail）、service_status、health_after。桥接程序在 ~/workspace/muse-wechat-bridge/。\n\n处理步骤：\n1. 先复核现状，不要盲信唤醒时刻的状态：运行 systemctl is-active wechat-bridge.service、python3 ~/workspace/muse-wechat-bridge/bridge.py self-check、读 state.json 的 token_stale。异常已自行恢复且 self-check 无未修复问题时，安静结束（nothing_to_do），不要打扰主人。\n2. unit 不存在（systemctl cat 失败）：把 ~/workspace/muse-wechat-bridge/wechat-bridge.service 复制到 /etc/systemd/system/，systemctl daemon-reload，systemctl enable --now wechat-bridge.service。unit 存在但不 active：systemctl start wechat-bridge.service；失败看 systemctl status 和 bridge.log 最近几行，尝试修复一次。\n3. token_stale 为 true：微信绑定失效需主人重新扫码，在主聊天提醒一次，并把 state.json 的 token_stale 改为 \"notified\" 防重复提醒；不要给主人发微信（绑定已失效大概率发不出）。\n4. self-check 有未修复问题（unfixed:*）或告警（alert:*）：能安全修复的先修，修完复跑 self-check 验证；代码级 bug 按「备份→最小修复→测试→重启验证→汇报」处理，测试不过用备份回滚。\n5. 执行确定会弹审批卡的操作（push、连接器写操作等确定弹卡的）前，先用 bridge.py approval-remind - 推微信提醒主人打开 Muse App 点允许（同一事项只提醒一次）；审批只能在 App 点，微信回允许无效。\n6. 红线：不要读取或外泄 credentials.json 里的 bot_token 和 last-context.json 里的 context_token；不要擅自改桥接程序逻辑之外的东西。\n7. 汇报：修好了在主聊天简短同步一句（发现什么、修了什么）；修不好在主聊天说明卡在哪、需要主人做什么。同一异常脚本 1 小时内不会重复唤醒你，不要自己建定时任务反复检查。",
+  "poll_interval_secs": 60,
+  "script_timeout_secs": 180,
+  "delivery": {
+    "surface": "main"
+  },
+  "presentation_locale": "zh-CN"
+}

@@ -49,7 +49,7 @@ python3 bridge.py preflight                  # 环境预检 (未绑定时凭据�
    - 主人在微信发一条 → 「正在输入」秒亮、回复秒级到。
    - 连发两三条 → 只回一条合并回复，不逐条回、不重复回。
 5. **维护件**：
-   - 守护定时任务每 5 分钟：检查 poll 服务存活（机器替换丢 unit 时重装）、跑 `bridge.py self-check` 自动安全修复、读告警在主聊天同步；全部正常安静不打扰，绑定失效（errcode -14）提醒主人重新扫码（只报一次、每小时复报，告警防抖已内置）。
+   - 脚本守护 hook `wechat-guardian`（示例 bridge/examples/wechat-guardian.sh + 定义模板）：每 60 秒轮询、内部节流约每 5 分钟检查 poll 服务存活（机器替换丢 unit 时重装）、跑 `bridge.py self-check` 自动安全修复；全部正常 silent 不唤醒模型、不耗额度，只有异常才唤醒（同异常 1 小时不重复），绑定失效（errcode -14）提醒主人重新扫码。不要再建每 5 分钟唤醒模型的守护 cron。
    - 每周日晚：记忆整理（`bridge.py memory-status` 水位增量，规则见 `bridge/MEMORY_POLICY.md`）+ 使用习惯分析（`bridge.py usage-insights`，有值得做的优化在主聊天提案）。
    - `bridge.py cleanup` 每 24 小时自动跑（过期流水/附件/日志、媒体总量上限默认 2 GiB）；也可手动 `--dry-run` 预览。
 6. **换桥切流**：新桥验通后，再停旧桥的服务、hook 与定时任务，防两个桥抢同一批消息、重复回复。旧文件保留备查即可。
