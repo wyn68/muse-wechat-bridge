@@ -9535,16 +9535,12 @@ TTS_SPEED = os.environ.get("BRIDGE_TTS_SPEED", "100")
 # 尝试转码压缩直发, 压不下再传文件床 public 发直链; 小文件直发
 # 上传失败也自动降级。语音不降级。
 LARGE_FILE_BYTES = 1100 * 1024
-# helper 约定: <helper> <文件> --folder <目录> --expire <1d|forever>
-# [--channel <渠道>], 输出 JSON 含 src/url。可选配置 (环境变量):
+# helper 约定: <helper> <文件> --folder public --expire <1d|forever>,
+# 输出 JSON 含 src/url。可选配置 (环境变量, 默认关):
 # BRIDGE_FILEBED_HELPER 上传 helper 路径 (未配则文件床降级不可用);
-# BRIDGE_FILEBED_FOLDER 默认目录 (默认 public, 可设自有目录名);
-# BRIDGE_FILEBED_CHANNEL 默认渠道 (如 telegram/cfr2, 留空走服务端默认);
 # BRIDGE_FILEBED_BASE_URL 直链域名前缀。
 IMGBED_UPLOAD = os.path.expanduser(os.environ.get("BRIDGE_FILEBED_HELPER", ""))
 IMGBED_BASE_URL = os.environ.get("BRIDGE_FILEBED_BASE_URL", "").rstrip("/")
-IMGBED_FOLDER = os.environ.get("BRIDGE_FILEBED_FOLDER", "public")
-IMGBED_CHANNEL = os.environ.get("BRIDGE_FILEBED_CHANNEL", "")
 
 
 def detect_media_kind(path):
@@ -9775,16 +9771,13 @@ def compress_video_for_wechat(path, max_bytes=None):
 def upload_to_filebed(path, temporary=False):
     """把文件传到文件床默认目录, 返回直链 URL。失败抛 ValueError。
     temporary=True (测试/临时文件) expire=1d 默认一天过期自动失效;
-    正式文件 forever。目录/渠道由 BRIDGE_FILEBED_FOLDER/CHANNEL 配置。"""
+    正式文件 forever。"""
     if not IMGBED_UPLOAD or not os.path.isfile(IMGBED_UPLOAD):
         raise ValueError("filebed not configured (optional: set BRIDGE_FILEBED_HELPER)")
-    cmd = [sys.executable, IMGBED_UPLOAD, path,
-           "--folder", IMGBED_FOLDER,
-           "--expire", "1d" if temporary else "forever"]
-    if IMGBED_CHANNEL:
-        cmd += ["--channel", IMGBED_CHANNEL]
     proc = subprocess.run(
-        cmd,
+        [sys.executable, IMGBED_UPLOAD, path,
+         "--folder", "public",
+         "--expire", "1d" if temporary else "forever"],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
     out = proc.stdout.decode("utf-8", "replace").strip()
     if proc.returncode != 0:

@@ -81,6 +81,3 @@
 - 守护改脚本 hook `wechat-guardian`（示例见 bridge/examples/wechat-guardian.sh 与 wechat-guardian-definition.template.json）：hook 每 60 秒轮询、脚本内部节流约每 5 分钟检查一次（self-check 安全自动修复、systemd 服务/unit、token_stale），全部正常 silent 不唤醒模型、不耗额度；只有异常才 wake，同异常指纹 1 小时内不重复唤醒，异常消失指纹清零。
 - 旧的每 5 分钟模型守护 cron 应停用，避免空耗；被唤醒时先复核现状，已自行恢复就安静结束。
 
-## 文件床默认配置（可选）
-- 大文件降级文件床为可选集成：`BRIDGE_FILEBED_HELPER` 配上传 helper，`BRIDGE_FILEBED_FOLDER` 配默认目录（默认 public），`BRIDGE_FILEBED_CHANNEL` 配默认渠道（如 telegram，留空走服务端默认），用户指定才换目录/渠道。
-- 测试/临时文件上传默认 expire=1d 一天过期（upload_to_filebed temporary=True）；正式交付文件 forever。删除类操作先列清单经主人确认。
