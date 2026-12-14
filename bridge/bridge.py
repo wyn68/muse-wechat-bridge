@@ -25,7 +25,7 @@
   analyze       文件深度处理 (用法: analyze <本地路径>): 提取正文/表格/结构信息,
                 生成 <路径>.extracted.txt 和 <路径>.analysis.json 并打印 JSON 摘要;
                 收到的文件附件会自动跑一遍, 摘要记入 inbox 的 attachments.analysis
-  task-start    登记长任务进度 (用法: task-start <message_id> <任务描述...>)
+  task-start    登记长任务进度 (用法: task-start <message_id> [--waiting-until <epoch|HH:MM>] [--no-heartbeat] <任务描述...>; 定时/守候等等待型任务带标记免心跳刷屏)
   task-update   更新长任务进度 (用法: task-update <message_id> <当前进度...>)
   task-done     标记长任务完成 (用法: task-done <message_id> [结果...])
   task-list     列出进行中的长任务 (加 --all 连最近完成的也列)
@@ -2676,7 +2676,74 @@ def _tasks_locked(fn):
         os.close(fd)
 
 
-def task_start(message_id, description):
+# ---------- 同一事项系统消息防重复 (2026-12-14 主人投诉) ----------
+# 一件事只说一遍: 确认回复/审批提醒/进度心跳短时间内同事项只保留
+# 信息最全一条。强标识 (邮箱/时刻/引号内原文) 重合或中文二元组
+# 相似度高即判同事项; 只查 outbox 近期成功发出的文本, 隐私占位跳过。
+
+_SAME_MATTER_STOP = {"主人", "已经", "可以", "需要", "这个", "那个",
+                     "一下", "时候", "进行", "处理", "任务", "事项",
+                     "微信", "告诉", "马上", "正在", "完成", "确认"}
+
+
+def _matter_strong_ids(text):
+    text = str(text or "")
+    ids = set(re.findall(r"[\w.+-]+@[\w-]+\.[\w.]+", text.lower()))
+    ids |= set(re.findall(r"\b\d{1,2}:\d{2}\b", text))
+    ids |= {q.strip() for q in
+            re.findall(r"[「『“]([^」』”]{2,30})[」』”]", text)}
+    return {i for i in ids if i}
+
+
+def _matter_bigrams(text):
+    text = re.sub(r"[^\u4e00-\u9fff]", "", str(text or ""))
+    return {text[i:i + 2] for i in range(len(text) - 1)} - _SAME_MATTER_STOP
+
+
+def _same_matter(a, b):
+    if _matter_strong_ids(a) & _matter_strong_ids(b):
+        return True
+    ba, bb = _matter_bigrams(a), _matter_bigrams(b)
+    if not ba or not bb:
+        return False
+    common = len(ba & bb)
+    return common >= 4 and common / min(len(ba), len(bb)) >= 0.35
+
+
+def _recent_outbox_texts(now, window_seconds):
+    rows = []
+    try:
+        lines = _read_lines(OUTBOX_FILE)[-60:]
+    except Exception:
+        return rows
+    for line in lines:
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if not r.get("ok") or r.get("privacy"):
+            continue
+        if now - (r.get("sent_at") or 0) > window_seconds:
+            continue
+        text = (r.get("text") or "").strip()
+        if text and text != "[隐私模式回复]":
+            rows.append(text)
+    return rows
+
+
+def _recent_same_matter(text, now, window_seconds, must_contain=()):
+    """近期已发同事项消息则返回该文本, 否则 None。"""
+    for prev in reversed(_recent_outbox_texts(now, window_seconds)):
+        if must_contain and not any(k in prev for k in must_contain):
+            continue
+        if _same_matter(text, prev):
+            return prev
+    return None
+
+
+
+def task_start(message_id, description, waiting_until=None,
+               no_heartbeat=False):
     now = int(time.time())
 
     def fn(tasks):
@@ -2692,6 +2759,8 @@ def task_start(message_id, description):
             "percent": None,
             "stage": None,
             "privacy": privacy_mode_on(),
+            "waiting_until": waiting_until,
+            "no_heartbeat": bool(no_heartbeat or waiting_until),
             "heartbeat_count": 0,
             "heartbeat_last_at": None,
             "heartbeat_last_attempt_at": None,
@@ -2745,6 +2814,10 @@ def task_update(message_id, progress, percent=None, stage=None,
     pct = f"（{task['percent']}%）" if task.get("percent") is not None else ""
     text = (f"主人，任务进度：{task.get('description', '')}{pct}\n"
             f"{task.get('stage') or progress}")
+    # 同一事项刚说过 (确认/审批/心跳) 就不再叠一条进度, 防刷屏
+    if _recent_same_matter(task.get("description", ""), now, 120):
+        task["_notify"] = {"sent": False, "reason": "recent_same_matter"}
+        return task
     result = _proactive_send_core(text)
     def mark(tasks):
         t = tasks.get(str(message_id))
@@ -2770,10 +2843,32 @@ TASK_HEARTBEAT_SECONDS = 180
 TASK_HEARTBEAT_MAX_PER_SWEEP = 3
 
 
+_WAITING_TEXT_RE = re.compile(
+    r"守候|等待|等到\s*\d|定时(发送|发|执行)|到点(再|发|执行)|"
+    r"\d{1,2}:\d{2}\s*(再|发|执行|提醒)")
+
+
+def _task_is_waiting(task, now):
+    """等待型任务 (定时发送/守候到点/等确认) 不是在干活, 不发心跳。
+    显式标记优先; 旧任务靠描述/阶段文案启发式识别。waiting_until
+    到点后恢复正常心跳 (到点还没做完才需要催进度)。"""
+    if task.get("no_heartbeat") and not task.get("waiting_until"):
+        return True
+    wu = task.get("waiting_until")
+    if wu:
+        return now < wu
+    text = " ".join(str(task.get(k) or "") for k in
+                    ("description", "stage", "progress"))
+    return bool(_WAITING_TEXT_RE.search(text))
+
+
 def _task_heartbeat_due(task, now):
     if task.get("status") != "active":
         return False
+    if _task_is_waiting(task, now):
+        return False
     last = max(task.get("started_at") or 0,
+               task.get("waiting_until") or 0,
                task.get("updated_at") or 0,
                task.get("last_notify_at") or 0,
                task.get("heartbeat_last_at") or 0,
@@ -2828,6 +2923,18 @@ def maybe_task_heartbeats(now=None, send_fn=None):
             results.append({"message_id": mid, "sent": False,
                             "reason": "no_longer_due"})
             continue
+        # 同一事项 2 分钟内刚发过确认/审批/进度, 心跳先押后一轮节流
+        if _recent_same_matter(fresh.get("description", ""), now, 120):
+            def _defer(tasks, mid=mid):
+                t = tasks.get(mid)
+                if t and t.get("status") == "active":
+                    t["heartbeat_last_attempt_at"] = int(now)
+                    return dict(t), True
+                return None, False
+            _tasks_locked(_defer)
+            results.append({"message_id": mid, "sent": False,
+                            "reason": "recent_same_matter"})
+            continue
         result = send(task_heartbeat_text(fresh, now, privacy)) or {}
         ok = bool(result.get("ok")) and not result.get("silent_drop")
         def mark(tasks, mid=mid, ok=ok):
@@ -2857,6 +2964,8 @@ def task_heartbeat_summary(now=None):
              if t.get("heartbeat_last_at")]
     next_due = None
     for t in active:
+        if _task_is_waiting(t, now):
+            continue
         last = max(t.get("started_at") or 0, t.get("updated_at") or 0,
                    t.get("last_notify_at") or 0,
                    t.get("heartbeat_last_at") or 0,
@@ -2869,6 +2978,8 @@ def task_heartbeat_summary(now=None):
         quiet = False
     return {"interval_seconds": TASK_HEARTBEAT_SECONDS,
             "active_tasks": len(active),
+            "waiting_tasks": sum(1 for t in active
+                                 if _task_is_waiting(t, now)),
             "due_now": sum(1 for t in active
                            if _task_heartbeat_due(t, now)),
             "quiet_suppressed": quiet,
@@ -9888,6 +9999,16 @@ def approval_remind(summary, send_fn=None, now=None):
             return {"ok": True, "deduped": True, "summary": summary,
                     "last_reminded_at": int(r["sent_at"]),
                     "note": "同事项 30 分钟内已提醒过, 不重复推"}
+    # 同一事项刚在确认回复里说过审批/定时安排, 不再单独提醒一遍
+    # (2026-12-14 主人投诉: 一件事审批提醒+确认+心跳三条)。真卡住
+    # 时的补发摘要通常与确认回复不同事项表述, 不受影响; 定时登记
+    # 本身不弹卡, 到点真弹卡再提醒不迟。
+    if _recent_same_matter(summary, now, 600,
+                           must_contain=("审批", "点允许", "App",
+                                         "定时", "守到", "到点")):
+        return {"ok": True, "deduped": True, "summary": summary,
+                "reason": "recent_same_matter",
+                "note": "同一事项近期已在回复里说明过, 不重复提醒"}
     quiet = is_quiet_now(now)
     text = (f"主人，这件事需要你在 Muse App 点一下允许，"
             f"我这边等你点完继续：{summary}\n"
@@ -10442,6 +10563,23 @@ def cmd_health():
     return 1 if health["status"] == "down" else 0
 
 
+def _parse_waiting_until(value):
+    """--waiting-until 值: epoch 秒或 HH:MM (Asia/Shanghai, 已过则
+    视为明天同一时刻)。解析不了返回 None (退化为普通任务)。"""
+    value = str(value or "").strip()
+    if value.isdigit():
+        return int(value)
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", value)
+    if not m:
+        return None
+    now = time.time()
+    dt = datetime.fromtimestamp(now, SHANGHAI_TZ).replace(
+        hour=int(m.group(1)), minute=int(m.group(2)),
+        second=0, microsecond=0)
+    ts = dt.timestamp()
+    return int(ts if ts > now else ts + 86400)
+
+
 def cmd_task(action, args):
     """长任务登记 (优化 2): start/update/done/list。"""
     if action == "list":
@@ -10463,6 +10601,8 @@ def cmd_task(action, args):
     # task-update 可带 --percent N --stage S --notify
     percent = stage = None
     notify = "--notify" in args
+    waiting_until = None
+    no_heartbeat = False
     rest_parts = []
     i = 1
     while i < len(args):
@@ -10477,6 +10617,13 @@ def cmd_task(action, args):
             stage = a.split("=", 1)[1]; i += 1
         elif a == "--notify":
             i += 1
+        elif a == "--no-heartbeat" or a == "--waiting":
+            no_heartbeat = True; i += 1
+        elif a == "--waiting-until" and i + 1 < len(args):
+            waiting_until = _parse_waiting_until(args[i + 1]); i += 2
+        elif a.startswith("--waiting-until="):
+            waiting_until = _parse_waiting_until(
+                a.split("=", 1)[1]); i += 1
         else:
             rest_parts.append(a); i += 1
     rest = " ".join(rest_parts).strip()
@@ -10507,7 +10654,9 @@ def cmd_task(action, args):
             print(json.dumps({"ok": False, "error": "missing description"},
                              ensure_ascii=False))
             return 1
-        task = task_start(message_id, rest)
+        task = task_start(message_id, rest,
+                          waiting_until=waiting_until,
+                          no_heartbeat=no_heartbeat)
     elif action == "update":
         task = task_update(message_id, rest or "处理中",
                            percent=percent, stage=stage, notify=notify)
