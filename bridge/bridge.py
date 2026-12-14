@@ -1328,8 +1328,11 @@ def agent_backlog_info(now=None):
                     active_claim = True
                     break
     return {
+        # 2026-12-14: 活跃认领只抑制 5-10 分钟窗口; 超 10 分钟仍未处理
+        # 说明认领者已死/被拦截, 必须告警 (今早积压被 active_claim 抑制漏报)
         "backlog": bool(oldest_wait > BACKLOG_ALERT_SECONDS
-                        and not active_claim),
+                        and (not active_claim
+                             or oldest_wait > 2 * BACKLOG_ALERT_SECONDS)),
         "unprocessed": len(unprocessed),
         "oldest_wait_seconds": oldest_wait,
         "active_claim": active_claim,
@@ -5774,6 +5777,10 @@ def cmd_poll():
                 dead_letter_sweep_backlog()
             except Exception as e:
                 log(f"dead-letter: backlog sweep failed err={e}")
+            try:
+                claim_release_stale()  # 认领超时释放+积压主动说明
+            except Exception as e:
+                log(f"claim: stale release failed err={e}")
             try:
                 evaluate_alerts()  # 积压/防抖告警, 状态机防刷屏
             except Exception as e:
@@ -10230,13 +10237,13 @@ def _confirm_wake_worker(entry, sender_id=None):
                  f"（确认 id={entry['id']}，类型={entry.get('kind')}）。\n"
                  f"事项: {entry.get('summary')}\n"
                  + (f"细节: {detail}\n" if detail else "")
-                 + "请立即执行，只执行一次（防重复副作用: 先核对"
-                   "是否已办过）；办完在微信汇报结果，并运行 "
-                   f"bridge.py confirm-done {entry['id']} 标记已执行；"
-                   "执行失败如实汇报，不要自行重试敏感动作。"),
+                 + "处理说明: 只执行一次 (先核对是否已办过防重复); "
+                   "办完微信汇报并标记 confirm-done "
+                   f"{entry['id']}; 失败如实汇报不自行重试敏感动作。"),
         "context_token": ctx.get("context_token"),
         "received_at": round(time.time(), 3),
         "worker_command": "确认中转",
+        "source": "bridge_synthetic",
         "confirm_id": entry["id"],
     }
     if entry.get("privacy"):
@@ -10678,8 +10685,8 @@ def cmd_task(action, args):
     return 0
 
 
-CLAIM_STALE_SECONDS = 600  # 认领超过 10 分钟视为失效可接管 (原 worker 可能已死)
-QUEUE_WAIT_SECONDS = 900   # 单线排队: 等上一批普通回复完成的最长等待, 超时放行防消息滞留
+CLAIM_STALE_SECONDS = 300  # 认领超过 5 分钟视为失效可接管 (2026-12-14: 安全拦截后 worker 静默退出, 600s 占批次太久)
+QUEUE_WAIT_SECONDS = 240   # 单线排队最长等待 (2026-12-14: 900s 会让重唤醒 worker 一起堵死)
 
 
 def claim_ids(ids):
@@ -10970,6 +10977,94 @@ def _claim_precheck():
         return {"error": str(e)}
 
 
+# ---------- claim 输出脱敏 (2026-12-14 可靠性升级) ----------
+# 根因: claim-pending 原样输出 inbox 记录, 含 context_token (长 base64
+# 凭证形态) 与 from_user_id, 多次触发系统安全检查, worker 静默退出、
+# 认领占批次、消息积压漏回。修复: 输出只给脱敏结构, 回复用
+# reply:<message_id> 引用, bridge 内部解析 token, 永不进 worker 上下文。
+
+def _public_message(rec):
+    """inbox 记录 -> worker 可见脱敏版 (去 context_token/from_user_id)。"""
+    out = {k: v for k, v in rec.items()
+           if k not in ("context_token", "from_user_id")}
+    mid = str(rec.get("message_id") or "")
+    out["reply_ref"] = f"reply:{mid}" if mid else "reply:latest"
+    out["source"] = ("bridge_synthetic" if rec.get("worker_command")
+                     or mid.startswith(("confirm-", "retry-"))
+                     else "wechat_user")
+    return out
+
+
+def resolve_reply_ref(arg):
+    """send/typing/媒体的第一个参数解析: reply:<message_id> 从 inbox
+    内部查 context_token; reply:latest/空 用最近存档; 旧式原始 token
+    仍兼容 (存量调用)。查不到回退最近存档, 再不行返回原样。"""
+    if not arg or arg == "reply:latest":
+        ctx = load_last_context() or {}
+        return ctx.get("context_token") or arg
+    if isinstance(arg, str) and arg.startswith("reply:"):
+        mid = arg[len("reply:"):]
+        for rec in reversed(_inbox_records()):
+            if str(rec.get("message_id")) == mid and rec.get("context_token"):
+                return rec["context_token"]
+        ctx = load_last_context() or {}
+        return ctx.get("context_token") or arg
+    return arg
+
+
+def claim_release_stale(now=None):
+    """poll 自愈清扫: 认领超 CLAIM_STALE_SECONDS 且未 processed 的,
+    释放认领目录+活跃批次, 让 hook 重唤醒 (180s) 的新 worker 能接管;
+    积压超 5 分钟主动推微信一句说明 (同批只推一次, 状态存 alert-state
+    旁的 backlog-notice.json)。返回释放条数。"""
+    now = now or time.time()
+    processed = _processed_ids()
+    released = []
+    unprocessed = []
+    for rec in _inbox_records():
+        mid = str(rec.get("message_id") or "")
+        if not mid or mid in processed:
+            continue
+        unprocessed.append(rec)
+        claim = os.path.join(CLAIMS_DIR, mid)
+        try:
+            if now - os.path.getmtime(claim) > CLAIM_STALE_SECONDS:
+                os.rmdir(claim)
+                released.append(mid)
+        except OSError:
+            pass
+    if released:
+        try:
+            _active_batch_release(released)
+        except Exception:
+            pass
+        log(f"claim: released {len(released)} stale claims for rewake")
+    # 积压超 5 分钟主动说明 (夜间抑制, 同批指纹只推一次)
+    if unprocessed:
+        oldest = min((r.get("received_at") or now) for r in unprocessed)
+        if now - oldest > BACKLOG_ALERT_SECONDS and not is_quiet_now():
+            import hashlib as _hl
+            fp = _hl.sha256(",".join(sorted(
+                str(r.get("message_id")) for r in unprocessed)
+            ).encode()).hexdigest()[:16]
+            notice_file = os.path.join(HERE, "backlog-notice.json")
+            state = load_json(notice_file) or {}
+            if state.get("fingerprint") != fp:
+                try:
+                    r = proactive_send(
+                        f"主人，微信有 {len(unprocessed)} 条消息处理卡住了，"
+                        "我正在自动恢复重试，不用你提醒；恢复后马上回复。",
+                        source="backlog-notice")
+                    if r.get("ok"):
+                        save_json(notice_file,
+                                  {"fingerprint": fp, "at": int(now)},
+                                  mode=0o600)
+                except Exception as e:
+                    log(f"backlog notice failed err={e}")
+    return len(released)
+
+
+
 def claim_pending(settle_seconds=SETTLE_SECONDS, max_wait=SETTLE_MAX_WAIT,
                   unfinished_seconds=SETTLE_UNFINISHED_SECONDS,
                   queue_wait=QUEUE_WAIT_SECONDS):
@@ -11022,7 +11117,10 @@ def claim_pending(settle_seconds=SETTLE_SECONDS, max_wait=SETTLE_MAX_WAIT,
             _active = task_list()
         except Exception:
             _active = []
-        return {"claimed": claimed, "messages": messages,
+        return {"claimed": claimed,
+                "messages": [_public_message(m) for m in messages],
+                "reply_hint": "回复用 bridge.py send reply:<最新message_id> - "
+                              "(--message-id 带全部认领id); 不要读 inbox 原文",
                 "active_tasks": _active,
                 "supplements_unread": [
                     {"task_message_id": t.get("message_id"),
@@ -11180,6 +11278,17 @@ def main():
         return cmd_claim(sys.argv[2:])
     if cmd == "claim-pending":
         return cmd_claim_pending(sys.argv[2:])
+    if cmd == "mark-processed":
+        # 主聊天补办微信事项后回写标记, 防积压/重复回复 (2026-12-14)
+        ids = [a for a in sys.argv[2:] if a.strip()]
+        for mid in ids:
+            mark_processed(mid)
+        try:
+            _active_batch_release(ids)
+        except Exception:
+            pass
+        print(json.dumps({"ok": True, "marked": ids}, ensure_ascii=False))
+        return 0
     if cmd in ("task-start", "task-update", "task-done", "task-list",
                "task-fail", "task-cancel", "task-status",
                "task-check-cancel", "task-supplements",
@@ -11193,16 +11302,16 @@ def main():
         return cmd_poll()
     if cmd == "send":
         args, mids = _extract_message_ids(sys.argv[2:])
-        return cmd_send(args[0], " ".join(args[1:]) if len(args) > 1 else "-", message_ids=mids)
+        return cmd_send(resolve_reply_ref(args[0]), " ".join(args[1:]) if len(args) > 1 else "-", message_ids=mids)
     if cmd == "typing":
-        return cmd_typing(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "")
+        return cmd_typing(resolve_reply_ref(sys.argv[2]), sys.argv[3] if len(sys.argv) > 3 else "")
     if cmd in ("send-image", "send-file", "send-video", "send-voice", "send-media"):
         kind = {"send-image": "image", "send-file": "file",
                 "send-video": "video", "send-voice": "voice"}.get(cmd)
         caption = " ".join(sys.argv[4:]) if len(sys.argv) > 4 else ""
-        return cmd_send_media(sys.argv[2], sys.argv[3], caption, kind=kind)
+        return cmd_send_media(resolve_reply_ref(sys.argv[2]), sys.argv[3], caption, kind=kind)
     if cmd == "speak":
-        return cmd_speak(sys.argv[2],
+        return cmd_speak(resolve_reply_ref(sys.argv[2]),
                          " ".join(sys.argv[3:]) if len(sys.argv) > 3 else "-")
     if cmd == "analyze":
         return cmd_analyze(sys.argv[2])
