@@ -81,3 +81,13 @@
 - 守护改脚本 hook `wechat-guardian`（示例见 bridge/examples/wechat-guardian.sh 与 wechat-guardian-definition.template.json）：hook 每 60 秒轮询、脚本内部节流约每 5 分钟检查一次（self-check 安全自动修复、systemd 服务/unit、token_stale），全部正常 silent 不唤醒模型、不耗额度；只有异常才 wake，同异常指纹 1 小时内不重复唤醒，异常消失指纹清零。
 - 旧的每 5 分钟模型守护 cron 应停用，避免空耗；被唤醒时先复核现状，已自行恢复就安静结束。
 
+## 投递可靠性与发送账本
+- 发送返回 `silent_drop=true` 表示服务端假装成功实际吞掉，等于没送达：不要标记已处理、不要立刻盲目重发同一条（防迟到投递重复），先在主聊天报告并等主人下一条消息时说明补发；health 的 delivery 字段有近 24h 静默丢弃/无回声计数，自检报 delivery_anomaly 时如实告知主人可能有漏回。无回声（no_echo）只审计不重发。
+- 主动推送遇 context_token 失效桥接会自动去 token 重试一次，返回 retried_without_context_token 属正常续命，不用处理。
+- 发送账本意图先行：同批同文已成功发过不会重复发，发送失败可正常重发（不要因为怕重复就不补发）；返回错误含「发送账本损坏/fail-closed」时不要反复重试，先在主聊天报告，等主人确认后再运行 `bridge.py send-ledger-repair` 人工修复。
+- health 含 probe（活探针）/send_ledger/corrupt_files/alerts 字段，问状态时如实汇报；smoke-test/preflight 可做端到端与环境自检。告警已防抖（轮询失败满 10 分钟才推微信、token 过期每小时复报、恢复报平安），收到告警动作时在主聊天同步一句即可，不要重复刷屏。
+
+## 省额度：脚本自检替代定时唤醒
+- 周期性检查（守护、每日外部状态检查等）优先脚本 hook 自检、异常才唤醒模型，不要建每几分钟唤醒模型的定时任务（一天数百次空耗）。守护示例见 bridge/examples/wechat-guardian.sh；每日检查示例见 bridge/examples/daily-check.sh（检查命令由环境变量配置、默认关）。
+- 控制台/状态页类空间不要每几分钟后台自动刷新，打开页面时补刷即可；多个周任务（如记忆整理+使用分析）合并到一次唤醒里做完。
+- worker 核心 prompt 只留高频规则，低频细则放 hook-features/ 按触发读；完全匹配的只读查询优先做成异步快捷指令（后台线程查询+模板回复），不唤醒 worker。

@@ -290,11 +290,14 @@
       语音); 故事原创/公版。「讲故事书」不触发。
 
 体验第四轮第一梯队 (2026-12-12 优化 37/38/39):
-  37. 博客数据指令: 「博客」完全匹配走 worker 抓 <主人的博客域名>
-      首页核实最新 3 篇 (标题/作者/日期/可见阅读数) 条列回复;
-      「评论」完全匹配走 worker 看公开页面可见的评论情况, 待审核
-      评论需登录后台的不擅自登录、如实说明可见范围。只读, 绝不
-      改动文章/评论。「博客写得不错」等说法不触发。
+  37. 博客数据指令: 配置了 BRIDGE_RSS_URL 时「博客」完全匹配由
+      poll 后台线程异步查 RSS 模板回复最新 5 篇 (标题/日期/链接),
+      不唤醒 worker、不阻塞收消息, 失败如实兜底; 未配置或隐私
+      模式回退 worker。「博客详情」走 worker 抓博客首页核实
+      作者/阅读数等 RSS 没有的字段; 「评论」走 worker 看公开页面
+      可见的评论情况, 待审核评论需登录后台的不擅自登录、如实
+      说明可见范围。只读, 绝不改动文章/评论。「博客写得不错」
+      等说法不触发。异步快捷查询框架可扩展到其他只读数据源。
   38. 邮件摘要指令: 「邮件」完全匹配走 worker 用 Gmail 连接器查
       未读邮件 (<主人邮箱>), 回未读数+最近 5 封发件人/
       主题/要点, 重要邮件标注; 验证码类只说有验证码邮件、不回显
@@ -6927,7 +6930,8 @@ def match_worker_command(text):
     「博客写得不错」是正常聊天, 不触发; 「讲故事 <主题>」带空格
     带主题。命中返回指令字符串, 否则 None。"""
     t = (text or "").strip()
-    if t in ("玩游戏", "不玩了", "讲故事", "博客", "评论", "邮件",
+    if t in ("玩游戏", "不玩了", "讲故事", "博客", "博客详情",
+             "评论", "邮件", "邮件详情",
              "云盘", "总结", "运行", "截图", "优化建议", "天气"):
         return t
     if t.startswith("讲故事 ") and t[len("讲故事 "):].strip():
@@ -7581,7 +7585,8 @@ def ack_category(record):
         return "extract"
     if text and any(p in text for p in ACK_TASK_PHRASES):
         return "task"
-    if text.strip() in ("博客", "评论", "邮件", "总结", "云盘",
+    if text.strip() in ("博客", "博客详情", "评论", "邮件",
+                        "邮件详情", "总结", "云盘",
                         "优化建议", "最新额度"):
         return "task"
     if text and ACK_TASK_START_RE.match(text.strip()):
@@ -8686,6 +8691,10 @@ def match_quick_command(msg):
     text = extract_text(msg).strip()
     if text in QUICK_COMMANDS:
         return text
+    # 异步快捷查询 (省额度): 配了 BRIDGE_RSS_URL 才启用「博客」
+    # 脚本秒回; 未配落 worker 按 blog-mail.md 处理
+    if text == "博客" and BRIDGE_RSS_URL:
+        return "博客"
     m = _HELP_CATEGORY_RE.match(text)
     if m and m.group(1) in HELP_CATEGORY_ALIASES:
         return "帮助 " + HELP_CATEGORY_ALIASES[m.group(1)]
@@ -9189,7 +9198,8 @@ HELP_CATEGORIES = [
         ("讲故事", "睡前短故事，可加主题"),
     ]),
     ("博客与邮件", "只读查看、发邮件先确认", [
-        ("博客", "看最新文章和阅读数（约一分钟）"),
+        ("博客", "看最新文章（配 RSS 秒回，未配约一分钟）"),
+        ("博客详情", "看最新文章作者/阅读数（约一分钟）"),
         ("评论", "看最新文章评论情况（约一分钟）"),
         ("邮件", "看未读邮件摘要（约一分钟）"),
         ("发邮件 …", "我写草稿，你确认后发送"),
@@ -9400,6 +9410,83 @@ def mark_processed(message_id):
         f.write(str(message_id) + "\n")
 
 
+
+# ---------- 异步快捷查询框架 (省额度, 可选, 默认关) ----------
+# 完全匹配的只读查询指令由 poll 后台线程异步执行 + 模板回复,
+# 不唤醒 worker、不阻塞收消息; 失败如实兜底并引导 worker 详情
+# 入口; 隐私模式回退 worker (见 handle_quick_command)。
+# 示例实现: BRIDGE_RSS_URL 配了才启用「博客」RSS 最新文章指令,
+# 未配置时「博客」仍走 worker。框架可按同样模式扩展其他只读
+# 数据源 (查什么由部署者自定, 桥本体不写死任何个人服务)。
+BRIDGE_RSS_URL = os.environ.get("BRIDGE_RSS_URL", "").strip()
+
+
+def _rss_latest_text(url, limit=5):
+    """拉 RSS/Atom 并拼最新文章模板。失败抛异常由调用方兜底,
+    字段缺失就不写, 不编造作者/阅读数等 feed 里没有的数据。"""
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "muse-wechat-bridge"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        raw = resp.read(2 * 1024 * 1024)
+    root = ET.fromstring(raw)
+    items = []
+    for item in root.iter():
+        if item.tag.rsplit("}", 1)[-1] not in ("item", "entry"):
+            continue
+        fields = {}
+        for child in item:
+            name = child.tag.rsplit("}", 1)[-1]
+            if name == "link" and child.get("href"):
+                fields.setdefault("link", child.get("href"))
+            elif child.text and child.text.strip():
+                fields.setdefault(name, child.text.strip())
+        title = fields.get("title")
+        if not title:
+            continue
+        date = (fields.get("pubDate") or fields.get("published")
+                or fields.get("updated") or "")
+        items.append((title, date[:16], fields.get("link") or ""))
+        if len(items) >= limit:
+            break
+    if not items:
+        raise ValueError("feed has no items")
+    lines = ["主人，博客最新文章：", ""]
+    for i, (title, date, link) in enumerate(items, 1):
+        lines.append(f"{i}. {title}" + (f"（{date}）" if date else ""))
+        if link:
+            lines.append(f"   {link}")
+        lines.append("")
+    lines.append("想看作者/阅读数回『博客详情』，看评论回『评论』。")
+    return "\n".join(lines).rstrip()
+
+
+def _async_quick_reply(token, base, from_user, context_token, command):
+    """后台线程执行异步快捷查询并模板回复 (source=quick, 配额/
+    outbox/分段照常)。只回只读查询结果, 失败如实说明不编造。"""
+    try:
+        if command == "博客":
+            reply = _rss_latest_text(BRIDGE_RSS_URL)
+        else:
+            return
+    except Exception as e:
+        log(f"quick async: '{command}' failed err={type(e).__name__}")
+        reply = (f"主人，『{command}』我刚没查成，稍后再发一次试试；"
+                 f"也可以回『{command}详情』让我详细查。")
+    try:
+        send_text_with(token, base, from_user, reply, context_token,
+                       source="quick", timeout=10, max_attempts=2)
+    except Exception as e:
+        log(f"quick async: send failed err={type(e).__name__}")
+
+
+def _start_async_quick(token, base, from_user, context_token, command):
+    import threading
+    threading.Thread(
+        target=_async_quick_reply,
+        args=(token, base, from_user, context_token, command),
+        daemon=True, name=f"quick-{command}").start()
+
+
 def handle_quick_command(token, base, from_user, msg, command):
     """秒回快捷指令并落流水。返回 True 表示已处理 (poll 不再走正常流程)。
     回复失败也标记已处理: 指令是即时查询, 失败了主人重发即可, 不让
@@ -9420,6 +9507,41 @@ def handle_quick_command(token, base, from_user, msg, command):
     # 指令首词; 隐私开/关指令本身可记流水, 其确认回复豁免脱敏。
     privacy_on = privacy_mode_on() and \
         command not in PRIVACY_TOGGLE_COMMANDS
+    if command == "博客" and BRIDGE_RSS_URL:
+        if privacy_on:
+            # 隐私模式不走脚本查询, 回退 worker (结果不落流水)
+            log(f"poll: quick '博客' privacy -> worker")
+            return False
+        send_typing(token, base, from_user, msg.get("context_token"), 1)
+        _start_async_quick(token, base, from_user,
+                           msg.get("context_token"), command)
+        mark_processed(message_id)
+        record = {
+            "message_id": message_id,
+            "from_user_id": from_user,
+            "text": extract_text(msg),
+            "context_token": msg.get("context_token"),
+            "create_time_ms": msg.get("create_time_ms"),
+            "received_at": round(time.time(), 3),
+            "quick_command": command,
+        }
+        lock_fd = os.open(INBOX_FILE + ".lock",
+                          os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_SH)
+            with open(INBOX_FILE, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        finally:
+            os.close(lock_fd)
+        try:
+            quote_cache_put(message_id, extract_text(msg),
+                            direction="in")
+        except Exception:
+            pass
+        update_health_state(force=True,
+                            last_message_at=int(time.time()))
+        log(f"poll: quick command '博客' id={message_id} async rss")
+        return True
     if command in ("存", "自检"):  # 可能要几秒, 先显示输入中免得像没反应
         send_typing(token, base, from_user, msg.get("context_token"), 1)
     context_token = msg.get("context_token")
@@ -9539,8 +9661,8 @@ LARGE_FILE_BYTES = 1100 * 1024
 # 输出 JSON 含 src/url。可选配置 (环境变量, 默认关):
 # BRIDGE_FILEBED_HELPER 上传 helper 路径 (未配则文件床降级不可用);
 # BRIDGE_FILEBED_BASE_URL 直链域名前缀。
-IMGBED_UPLOAD = os.path.expanduser(os.environ.get("BRIDGE_FILEBED_HELPER", ""))
-IMGBED_BASE_URL = os.environ.get("BRIDGE_FILEBED_BASE_URL", "").rstrip("/")
+FILEBED_HELPER = os.path.expanduser(os.environ.get("BRIDGE_FILEBED_HELPER", ""))
+FILEBED_BASE_URL = os.environ.get("BRIDGE_FILEBED_BASE_URL", "").rstrip("/")
 
 
 def detect_media_kind(path):
@@ -9772,10 +9894,10 @@ def upload_to_filebed(path, temporary=False):
     """把文件传到文件床默认目录, 返回直链 URL。失败抛 ValueError。
     temporary=True (测试/临时文件) expire=1d 默认一天过期自动失效;
     正式文件 forever。"""
-    if not IMGBED_UPLOAD or not os.path.isfile(IMGBED_UPLOAD):
+    if not FILEBED_HELPER or not os.path.isfile(FILEBED_HELPER):
         raise ValueError("filebed not configured (optional: set BRIDGE_FILEBED_HELPER)")
     proc = subprocess.run(
-        [sys.executable, IMGBED_UPLOAD, path,
+        [sys.executable, FILEBED_HELPER, path,
          "--folder", "public",
          "--expire", "1d" if temporary else "forever"],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
@@ -9802,13 +9924,13 @@ def upload_to_filebed(path, temporary=False):
     if not src:
         raise ValueError(f"filebed upload response missing src: {out[:200]}")
     if src.startswith("/"):
-        if not IMGBED_BASE_URL:
+        if not FILEBED_BASE_URL:
             raise ValueError("filebed returned relative src but BRIDGE_FILEBED_BASE_URL unset")
-        src = IMGBED_BASE_URL + src
+        src = FILEBED_BASE_URL + src
     if not src.startswith("https://"):
         raise ValueError("refusing non-https filebed url")
-    if IMGBED_BASE_URL:
-        want = (urllib.parse.urlparse(IMGBED_BASE_URL).hostname or "").lower()
+    if FILEBED_BASE_URL:
+        want = (urllib.parse.urlparse(FILEBED_BASE_URL).hostname or "").lower()
         host = (urllib.parse.urlparse(src).hostname or "").lower()
         if want and not (host == want or host.endswith("." + want)):
             raise ValueError(f"refusing unexpected filebed url host: {host}")

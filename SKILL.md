@@ -50,7 +50,7 @@ python3 bridge.py preflight                  # 环境预检 (未绑定时凭据�
    - 连发两三条 → 只回一条合并回复，不逐条回、不重复回。
 5. **维护件**：
    - 脚本守护 hook `wechat-guardian`（示例 bridge/examples/wechat-guardian.sh + 定义模板）：每 60 秒轮询、内部节流约每 5 分钟检查 poll 服务存活（机器替换丢 unit 时重装）、跑 `bridge.py self-check` 自动安全修复；全部正常 silent 不唤醒模型、不耗额度，只有异常才唤醒（同异常 1 小时不重复），绑定失效（errcode -14）提醒主人重新扫码。不要再建每 5 分钟唤醒模型的守护 cron。
-   - 每周日晚：记忆整理（`bridge.py memory-status` 水位增量，规则见 `bridge/MEMORY_POLICY.md`）+ 使用习惯分析（`bridge.py usage-insights`，有值得做的优化在主聊天提案）。
+   - 每周日晚一次唤醒做完两件事（省额度，不要拆两个定时任务）：记忆整理（`bridge.py memory-status` 水位增量，规则见 `bridge/MEMORY_POLICY.md`）+ 使用习惯分析（`bridge.py usage-insights`，有值得做的优化在主聊天提案）。
    - `bridge.py cleanup` 每 24 小时自动跑（过期流水/附件/日志、媒体总量上限默认 2 GiB）；也可手动 `--dry-run` 预览。
 6. **换桥切流**：新桥验通后，再停旧桥的服务、hook 与定时任务，防两个桥抢同一批消息、重复回复。旧文件保留备查即可。
 
@@ -78,10 +78,21 @@ python3 bridge.py preflight                  # 环境预检 (未绑定时凭据�
 - `BRIDGE_FILEBED_HELPER` + `BRIDGE_FILEBED_BASE_URL`：文件床大文件直链降级与「存/云盘」指令。helper 约定：`<helper> <文件> --folder public --expire forever` 输出 JSON 含 `src`/`url`。
 - `BRIDGE_TTS_BIN` / `BRIDGE_TTS_VOICE` / `BRIDGE_TTS_SPEED`：语音回复 TTS（Muse 环境默认 `/opt/hatch/bin/tts`）。
 - `BRIDGE_SUBSCRIPTION_BIN`：额度查询工具（默认 Muse 环境路径）。
+- `BRIDGE_RSS_URL`：博客 RSS 地址。配了才启用「博客」异步快捷查询（poll 后台线程查 RSS 模板回复最新 5 篇，不唤醒 worker；失败如实兜底引导「博客详情」，隐私模式回退 worker）；未配时「博客」走 worker。
+- `BRIDGE_DAILY_CHECK_CMD`：每日脚本检查命令（配合 `examples/daily-check.sh` hook 模板，默认关；输出 JSON 含 `"ok": false` 或退出码非 0 才唤醒模型）。
 - `BRIDGE_NOTES_DIR`：草稿/纪要笔记目录（默认 `~/workspace/notes`）。
 - `BRIDGE_MEMORY_FILE` / `BRIDGE_MEMORY_DIR`：账号记忆文件/目录（默认 `~/MEMORY.md`、`~/memory`）。
 - `BRIDGE_YT_DLP` / `BRIDGE_VIDEO_FALLBACK=1`：视频链接解析（第三方兜底默认关，开启前征得主人同意，只传公开分享链接）。
 - 表情图：把图片放 `stickers/sticker.png` 后「表情」指令可用；博客/邮件指令需主人另行配置博客或连接邮箱（见 hook-features 对应文件头部说明）。
+
+## 省额度指南（避免空耗）
+
+桥接本身收消息/快捷指令秒回是本地脚本，不耗模型额度；空耗主要来自「定时唤醒模型做例行检查」。三条原则：
+
+1. **例行检查脚本化**：守护、每日外部状态检查等周期任务用脚本 hook 自检、异常才唤醒（守护示例 `examples/wechat-guardian.sh`，每日检查示例 `examples/daily-check.sh` + 定义模板，检查命令用 `BRIDGE_DAILY_CHECK_CMD` 配置、默认关）。不要建每几分钟/每天唤醒模型的检查 cron。状态页/控制台类空间也不要每几分钟后台自动刷新，打开页面时补刷即可。
+2. **合并唤醒**：多个周任务（如记忆整理+使用分析）合成一次唤醒做完，不要拆成多个定时任务。
+3. **每条消息少带规则、少唤醒**：worker 核心 prompt 只留高频规则（首响/认领/记忆/隐私/路由/回复/守候），低频细则（可靠性/审批/确认中转/死信重试等）放 `hook-features/` 按触发读；完全匹配的只读查询做成异步快捷指令（后台线程查询+模板回复、失败如实兜底保留 worker 详情入口、隐私模式回退 worker），示例见 `BRIDGE_RSS_URL` 的「博客」指令，框架可扩展到其他只读数据源。
+
 
 ## 红线
 
