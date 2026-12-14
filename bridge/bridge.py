@@ -78,6 +78,15 @@
                 主动推微信提醒主人打开 App 点允许, 微信回「允许」无效;
                 同事项 30 分钟内只推一次去重, 夜间安静时段也推
                 ——主人正在等这件事, 属紧急例外, 文案会注明)
+  confirm-request 自有确认中转登记 (用法: confirm-request [--kind 类型]
+                [--ttl 秒] -, 摘要走 stdin、细节以 --- 分隔; 主动推
+                微信一条带随机口令, 主人回「确认 <口令>」执行、
+                「取消 <口令>」放弃, 默认 30 分钟超时自动取消;
+                Muse 原生审批卡仍只能 App 点, 见 approval-remind)
+  confirm-list  列待确认事项 JSON
+  confirm-resolve 按口令确认/取消 (用法: confirm-resolve <口令>
+                confirm|cancel; 微信回复由桥接自动处理, 此为兜底)
+  confirm-done  标记确认事项已执行 (用法: confirm-done <确认id>)
   smoke-test    端到端自检 (只读; --send-test 才真发主动推送测试)
   doctor        一键验收 (preflight+smoke-test+health 汇总,
                 零 FAIL 通过; --json 输出 JSON)
@@ -443,6 +452,7 @@ ALLOWED_SENDERS_FILE = os.path.join(HERE, "allowed-senders.json")
 LAST_CONTEXTS_FILE = os.path.join(HERE, "last-contexts.json")
 PENDING_CONFIRM_FILE = os.path.join(HERE, "pending-confirmations.json")
 APPROVAL_REMINDERS_FILE = os.path.join(HERE, "approval-reminders.json")
+CONFIRMATIONS_FILE = os.path.join(HERE, "confirmations.json")
 FILE_INDEX_MAX = 500
 BACKLOG_ALERT_SECONDS = 300  # 未处理超 5 分钟且无活跃认领=Agent 积压
 DELIVERY_ECHO_TIMEOUT_SECONDS = 120
@@ -930,7 +940,7 @@ def _quick_dead_letter_replay_ask(index):
     _confirm_set("dead_letter_replay", e["id"])
     return (f"主人，确认重放这条吗？\n\n> {(e.get('summary') or '')[:120]}"
             "\n\n回 `确认重放` 我就发（5 分钟内有效，账本防重复）；"
-            "不回就不会发。")
+            "回 `取消` 放弃，不回也不会发。")
 
 
 def _quick_dead_letter_replay_confirm():
@@ -1821,6 +1831,7 @@ _STATE_JSON_SPECS = [
     ("allowed-senders.json", dict, True),
     ("last-contexts.json", dict, True),
     ("pending-confirmations.json", dict, True),
+    ("confirmations.json", dict, True),
     ("file-index.json", list, True),
     ("file-index-search.json", dict, True),
     ("send-ledger.json", dict, False),
@@ -3155,7 +3166,7 @@ def _quick_retry_ask(index):
     return (f"主人，确认重试这个任务吗？\n\n> {t.get('description', '')}"
             f"\n\n上次失败: {(t.get('error') or '')[:120]}\n\n"
             "回 `确认重试` 我就重新办（5 分钟内有效），"
-            "会先核对已完成部分防重复副作用。")
+            "回 `取消` 放弃；会先核对已完成部分防重复副作用。")
 
 
 def _quick_retry_confirm():
@@ -3802,6 +3813,7 @@ def collect_health(now=None, with_probe=False):
         "unknown_senders": unknown_senders_summary(),
         "dead_letter": dead_letter_summary(),
         "approval_reminder": approval_reminder_summary(now),
+        "confirmations": confirmations_summary(now),
         "task_heartbeat": task_heartbeat_summary(now),
         "link_cache": link_cache_summary(now),
         "quota_cache": quota_freshness(now),
@@ -5639,6 +5651,11 @@ def cmd_poll():
             maybe_task_heartbeats()
         except Exception as e:
             log(f"heartbeat: sweep failed err={e}")
+        # 自有确认中转: 超时自动取消并推微信告知未执行 (夜间延后)
+        try:
+            confirmations_sweep()
+        except Exception as e:
+            log(f"confirm: sweep failed err={e}")
         update_health_state(fail_streak=fail_streak)
         if time.time() - last_alert_check >= 60:
             last_alert_check = time.time()
@@ -6786,7 +6803,7 @@ def _quick_delete_file_text(name):
               {"name": name, "url": url,
                "created_at": int(time.time())}, mode=0o600)
     return (f"主人，确认要删这个文件吗？\n\n{name}\n{url}\n\n"
-            "回『确认删』我再处理，回其他内容就取消。")
+            "回『确认删』我再处理，回『取消』放弃。")
 
 
 def _quick_confirm_delete_text():
@@ -8006,7 +8023,7 @@ QUICK_COMMANDS = ("状态", "任务", "额度", "帮助", "菜单", "自检",
                   "隐私开", "隐私关",
                   "纪要开", "纪要关", "纪要取消", "确认删", "自选股",
                   "找文件", "再发文件",
-                  "死信", "确认重放", "重试任务", "确认重试",
+                  "死信", "确认重放", "重试任务", "确认重试", "待确认",
                   "/stop", "停下当前任务", "/queue", "队列")
 
 # 新第二梯队 5/6: 针对最近一批附件 (pending-save 登记) 的指令。
@@ -8055,6 +8072,8 @@ _FIND_FILE_RE = re.compile(r"^找文件\s+(.+)$", re.S)
 _RESEND_FILE_RE = re.compile(r"^再发文件\s+(\d+)$")
 _DEAD_LETTER_REPLAY_RE = re.compile(r"^重放死信\s+(\d+)$")
 _TASK_RETRY_RE = re.compile(r"^重试\s+(\d+)$")
+# 自有确认中转口令: 「确认 1234」/「取消 1234」完全匹配才触发
+_CONFIRM_CODE_RE = re.compile(r"^(确认|取消)\s+(\d{4})$")
 
 # 第三轮第一梯队 29: 单位换算确定性计算, 桥接秒回。防误伤: 必须是
 # 「数字+单位」完全匹配 (如「10公里」), 「走了10公里」不触发。
@@ -8389,6 +8408,17 @@ def match_quick_command(msg):
     m = _TASK_RETRY_RE.match(text)
     if m:
         return f"重试 {m.group(1)}"
+    m = _CONFIRM_CODE_RE.match(text)
+    if m:
+        return f"{m.group(1)}确认 {m.group(2)}"
+    if text == "取消":
+        # 裸取消只在真有待确认时秒回, 否则落 worker 按普通聊天/
+        # 邮件草稿取消等既有流程处理, 不误伤
+        try:
+            if _any_pending_confirm():
+                return "取消确认"
+        except Exception:
+            pass
     if _UNIT_RE.match(text):
         return "单位换算 " + text
     weather = _match_weather_command(text)
@@ -8873,6 +8903,8 @@ HELP_CATEGORIES = [
         ("/stop", "叫停当前长任务（不停桥接）"),
         ("死信", "看发送失败积压，重放先确认"),
         ("重试任务", "看失败任务，确认后重试"),
+        ("待确认", "看等你确认的事项"),
+        ("确认 口令", "确认执行待确认事项（取消用 `取消 口令`）"),
         ("自检", "检查并自动修复小问题"),
         ("控制台", "去 Muse App 空间看状态和流水"),
         ("帮助 分类", "只看一类指令，如 `帮助 文件`"),
@@ -8923,7 +8955,7 @@ def _quick_help_text(category=None):
     return "\n".join(lines)
 
 
-def quick_command_reply(command):
+def quick_command_reply(command, from_user=None):
     if command == "死信":
         return _quick_dead_letter_text()
     m = _DEAD_LETTER_REPLAY_RE.match(command)
@@ -8938,6 +8970,15 @@ def quick_command_reply(command):
         return _quick_retry_ask(int(m.group(1)))
     if command == "确认重试":
         return _quick_retry_confirm()
+    if command == "待确认":
+        return _quick_pending_confirm_text()
+    if command == "取消确认":
+        return _quick_cancel_confirm_text(from_user)
+    m = re.match(r"^(确认|取消)确认 (\d{4})$", command)
+    if m:
+        return _quick_confirm_resolve_text(
+            "confirm" if m.group(1) == "确认" else "cancel",
+            m.group(2), from_user)
     if command in ("/stop", "停下当前任务"):
         return _quick_stop_text()
     if command in ("/queue", "队列"):
@@ -9099,7 +9140,7 @@ def handle_quick_command(token, base, from_user, msg, command):
                 result = None
     if result is None:
         try:
-            reply = quick_command_reply(command)
+            reply = quick_command_reply(command, from_user)
         except Exception as e:
             log(f"quick: build reply failed cmd={command} err={e}")
             reply = "主人，这个指令我刚没查成，稍后再发一次试试。"
@@ -9876,6 +9917,441 @@ def cmd_approval_remind(args):
     return 0 if result.get("ok") else 1
 
 
+# ---------- 自有确认中转 (2026-12-14 手机审批中转第 2 层) ----------
+# Muse 原生审批卡只能 App 点 (approval-remind 提醒); 助手自己发起
+# 的确认 (发邮件/删文件/重放/重试/其他敏感动作) 统一走这里:
+# confirm-request 登记+主动推微信一条 (事项+随机口令), 主人回
+# 「确认 <口令>」桥接秒回并合成唤醒 worker 执行一次, 回「取消
+# <口令>」或裸「取消」(仅一条待确认时) 放弃, 默认 30 分钟超时
+# 自动取消不执行。只认白名单主人回复 (poll 已过滤陌生人, resolve
+# 再校验一遍); 口令 4 位随机防误触; 同事项只执行一次 (状态机
+# pending->confirmed/cancelled/expired 原子迁移, 重复确认幂等);
+# 审计存 confirmations.json (0600); 隐私模式不登记摘要/细节原文。
+
+CONFIRM_DEFAULT_TTL_SECONDS = 1800
+CONFIRM_MAX_ITEMS = 200
+
+
+def _confirmations_locked(fn):
+    return _locked_json(CONFIRMATIONS_FILE, {"items": []}, fn)
+
+
+def _confirm_expire_locked(items, now):
+    """把过期 pending 标 expired, 返回新过期条目列表 (调用方在锁内)。"""
+    newly = []
+    for e in items:
+        if e.get("status") == "pending" and \
+                now > (e.get("expires_at") or 0):
+            e["status"] = "expired"
+            e["resolved_at"] = int(now)
+            e["notice_pending"] = True
+            newly.append(e)
+    return newly
+
+
+def confirmations_sweep(now=None, notify_fn=None):
+    """过期清扫: 标 expired 并推微信告知超时未执行 (夜间延到白天)。
+    poll 每轮调用; 返回新过期条目。通知失败保留 notice_pending
+    下轮重试, 成功后清除, 只通知一次。"""
+    now = now or time.time()
+    def fn(data):
+        items = data.setdefault("items", [])
+        newly = _confirm_expire_locked(items, now)
+        pending_notice = [e for e in items
+                          if e.get("status") == "expired"
+                          and e.get("notice_pending")]
+        return (newly, pending_notice), bool(newly)
+    newly, pending_notice = _confirmations_locked(fn)
+    if pending_notice and not is_quiet_now(now):
+        send = notify_fn or (lambda s: _proactive_send_core(s, force=True))
+        for e in pending_notice:
+            text = (f"主人，这件确认已超时、没有执行："
+                    f"{e.get('summary') or '（隐私事项）'}\n"
+                    "还需要办的话再跟我说一声，我重新登记。")
+            try:
+                result = send(text) or {}
+            except Exception as ex:
+                log(f"confirm: expire notice failed id={e.get('id')} "
+                    f"err={ex}")
+                result = {}
+            if result.get("ok"):
+                def clear(data, cid=e.get("id")):
+                    for x in data.get("items") or []:
+                        if x.get("id") == cid:
+                            x["notice_pending"] = False
+                    return None, True
+                _confirmations_locked(clear)
+    return newly
+
+
+def confirmations_summary(now=None):
+    now = now or time.time()
+    data = load_json(CONFIRMATIONS_FILE) or {}
+    items = [e for e in (data.get("items") or [])
+             if isinstance(e, dict)]
+    pending = [e for e in items if e.get("status") == "pending"
+               and now <= (e.get("expires_at") or 0)]
+    return {
+        "pending": len(pending),
+        "next_expires_at": min((e["expires_at"] for e in pending),
+                               default=None),
+        "confirmed_24h": sum(
+            1 for e in items if e.get("status") in ("confirmed",
+                                                    "executed")
+            and (e.get("resolved_at") or 0) >= now - 86400),
+        "cancelled_24h": sum(
+            1 for e in items if e.get("status") == "cancelled"
+            and (e.get("resolved_at") or 0) >= now - 86400),
+        "expired_24h": sum(
+            1 for e in items if e.get("status") == "expired"
+            and (e.get("resolved_at") or 0) >= now - 86400),
+    }
+
+
+def confirm_request(kind, summary, detail=None, ttl=None,
+                    send_fn=None, now=None):
+    """登记一条待确认并主动推微信。返回 dict (含 id/code)。
+    同 kind+summary 已有 pending 时幂等返回既有条目不重复推。"""
+    now = now or time.time()
+    kind = (kind or "generic").strip()[:40] or "generic"
+    summary = " ".join((summary or "").split())[:300]
+    if not summary:
+        return {"ok": False, "error": "确认事项摘要为空"}
+    if summary.startswith("--"):
+        return {"ok": False,
+                "error": "确认事项摘要不能以 -- 开头(疑似误传参数)"}
+    ttl = int(ttl or CONFIRM_DEFAULT_TTL_SECONDS)
+    ttl = max(60, min(ttl, 86400))
+    privacy = privacy_mode_on()
+    stored_summary = "（隐私事项）" if privacy else summary
+    stored_detail = None if privacy else (
+        str(detail)[:2000] if detail else None)
+
+    def fn(data):
+        items = data.setdefault("items", [])
+        _confirm_expire_locked(items, now)
+        for e in items:
+            if e.get("status") == "pending" and \
+                    e.get("kind") == kind and \
+                    e.get("summary") == stored_summary:
+                return (dict(e), True), True
+        used = {e.get("code") for e in items
+                if e.get("status") == "pending"}
+        code = None
+        for _ in range(50):
+            cand = f"{secrets.randbelow(10000):04d}"
+            if cand not in used:
+                code = cand
+                break
+        entry = {
+            "id": f"cf-{int(now)}-{secrets.token_hex(3)}",
+            "kind": kind,
+            "summary": stored_summary,
+            "detail": stored_detail,
+            "code": code,
+            "status": "pending",
+            "privacy": privacy,
+            "created_at": int(now),
+            "expires_at": int(now) + ttl,
+            "resolved_at": None,
+            "resolved_by": None,
+            "notice_pending": False,
+        }
+        items.append(entry)
+        del items[:-CONFIRM_MAX_ITEMS]
+        return (dict(entry), False), True
+    entry, deduped = _confirmations_locked(fn)
+    if deduped:
+        return {"ok": True, "deduped": True, "id": entry["id"],
+                "code": entry["code"],
+                "expires_at": entry["expires_at"],
+                "note": "同事项已有待确认, 不重复推送"}
+    minutes = max(1, round(ttl / 60))
+    text = (f"主人，需要你确认一件事：\n\n> {stored_summary}\n\n"
+            f"回 `确认 {entry['code']}` 我就执行，"
+            f"回 `取消 {entry['code']}` 放弃"
+            f"（{minutes} 分钟内有效，超时自动取消、不执行）。\n"
+            "发 `待确认` 可看全部待确认事项。")
+    if is_quiet_now(now):
+        text += "\n（夜间也提醒，是因为这件事在等你确认。）"
+    send = send_fn or (lambda s: _proactive_send_core(s, force=True))
+    try:
+        result = dict(send(text) or {})
+    except Exception as e:
+        result = {"ok": False, "error": str(e)}
+    log(f"confirm: requested id={entry['id']} kind={kind} "
+        f"notify_ok={bool(result.get('ok'))} privacy={privacy}")
+    return {"ok": bool(result.get("ok")), "id": entry["id"],
+            "code": entry["code"], "kind": kind,
+            "expires_at": entry["expires_at"], "notify": result,
+            "note": ("已推微信等主人回口令" if result.get("ok") else
+                     "已登记但微信推送失败, 主人发『待确认』可看到")}
+
+
+def confirm_list(now=None):
+    now = now or time.time()
+    confirmations_sweep(now=now, notify_fn=lambda s: {"ok": False})
+    data = load_json(CONFIRMATIONS_FILE) or {}
+    items = [e for e in (data.get("items") or [])
+             if isinstance(e, dict) and e.get("status") == "pending"]
+    return sorted(items, key=lambda e: e.get("created_at") or 0)
+
+
+def _confirm_wake_worker(entry, sender_id=None):
+    """确认后合成未处理 inbox 记录唤醒 worker 执行一次。"""
+    ctx = load_last_context(sender_id) or load_last_context() or {}
+    synth_id = f"confirm-{entry['id']}-{int(time.time())}"
+    detail = entry.get("detail")
+    record = {
+        "message_id": synth_id,
+        "from_user_id": ctx.get("from_user_id") or owner_sender_id(),
+        "text": (f"[确认中转] 主人已在微信确认执行这件事"
+                 f"（确认 id={entry['id']}，类型={entry.get('kind')}）。\n"
+                 f"事项: {entry.get('summary')}\n"
+                 + (f"细节: {detail}\n" if detail else "")
+                 + "请立即执行，只执行一次（防重复副作用: 先核对"
+                   "是否已办过）；办完在微信汇报结果，并运行 "
+                   f"bridge.py confirm-done {entry['id']} 标记已执行；"
+                   "执行失败如实汇报，不要自行重试敏感动作。"),
+        "context_token": ctx.get("context_token"),
+        "received_at": round(time.time(), 3),
+        "worker_command": "确认中转",
+        "confirm_id": entry["id"],
+    }
+    if entry.get("privacy"):
+        record["privacy"] = True
+    _append_inbox_record(record)
+    return synth_id
+
+
+def confirm_resolve(code, action, sender_id=None, now=None,
+                    wake=True):
+    """按口令确认/取消。action=confirm|cancel。
+    返回 dict 含 reply_text (供快捷秒回)。重复确认幂等:
+    已解决的口令只回状态不重复执行。"""
+    now = now or time.time()
+    code = str(code or "").strip()
+    if sender_id and str(sender_id) not in allowed_senders():
+        return {"ok": False, "error": "not_whitelisted",
+                "reply_text": "主人，这个口令我不认。"}
+    outcome = {}
+
+    def fn(data):
+        items = data.setdefault("items", [])
+        _confirm_expire_locked(items, now)
+        target = None
+        resolved = None
+        for e in items:
+            if e.get("code") != code:
+                continue
+            if e.get("status") == "pending":
+                target = e
+            elif resolved is None or \
+                    (e.get("resolved_at") or 0) > \
+                    (resolved.get("resolved_at") or 0):
+                resolved = e
+        if target is None:
+            outcome["resolved"] = dict(resolved) if resolved else None
+            return None, True
+        target["status"] = ("confirmed" if action == "confirm"
+                            else "cancelled")
+        target["resolved_at"] = int(now)
+        target["resolved_by"] = _mask_sender_id(sender_id) \
+            if sender_id else "local-cli"
+        outcome["entry"] = dict(target)
+        return dict(target), True
+    entry = _confirmations_locked(fn)
+    if entry is None:
+        resolved = outcome.get("resolved")
+        if resolved:
+            def _clear_notice(data, cid=resolved.get("id")):
+                for x in data.get("items") or []:
+                    if x.get("id") == cid:
+                        x["notice_pending"] = False
+                return None, True
+            _confirmations_locked(_clear_notice)
+            status_cn = {"confirmed": "已确认、正在执行",
+                         "executed": "已确认并执行完",
+                         "cancelled": "已取消",
+                         "expired": "已超时取消、没有执行"}.get(
+                             resolved.get("status"),
+                             resolved.get("status"))
+            return {"ok": True, "already_resolved": True,
+                    "id": resolved.get("id"),
+                    "status": resolved.get("status"),
+                    "reply_text": (f"主人，这件确认{status_cn}："
+                                   f"{resolved.get('summary')}\n"
+                                   "不会重复执行。")}
+        return {"ok": False, "error": "code_not_found",
+                "reply_text": ("主人，这个口令对不上待确认事项"
+                               "（可能已超时或口令有误）。"
+                               "发 `待确认` 看当前待确认清单。")}
+    if action == "cancel":
+        log(f"confirm: cancelled id={entry['id']}")
+        return {"ok": True, "id": entry["id"], "status": "cancelled",
+                "reply_text": (f"主人，已取消、不会执行："
+                               f"{entry.get('summary')}")}
+    synth_id = None
+    if wake:
+        try:
+            synth_id = _confirm_wake_worker(entry, sender_id)
+        except Exception as e:
+            log(f"confirm: wake worker failed id={entry['id']} err={e}")
+    log(f"confirm: confirmed id={entry['id']} synth={synth_id}")
+    return {"ok": True, "id": entry["id"], "status": "confirmed",
+            "synthetic_message_id": synth_id,
+            "reply_text": (f"主人，已确认，马上执行："
+                           f"{entry.get('summary')}\n"
+                           "办完我再告诉你结果。")}
+
+
+def confirm_done(confirm_id, now=None):
+    now = now or time.time()
+
+    def fn(data):
+        for e in data.get("items") or []:
+            if e.get("id") == confirm_id:
+                if e.get("status") == "confirmed":
+                    e["status"] = "executed"
+                    e["executed_at"] = int(now)
+                    return dict(e), True
+                return dict(e), False
+        return None, False
+    entry = _confirmations_locked(fn)
+    if entry is None:
+        return {"ok": False, "error": "确认 id 不存在"}
+    return {"ok": True, "id": entry["id"], "status": entry["status"]}
+
+
+def _any_pending_confirm(now=None):
+    """裸「取消」是否命中: 统一待确认或旧确认流 (死信/重试/删文件)。"""
+    now = now or time.time()
+    if confirm_list(now=now):
+        return True
+    legacy = load_json(PENDING_CONFIRM_FILE) or {}
+    if any(isinstance(v, dict) and now <= (v.get("expires_at") or 0)
+           for v in legacy.values()):
+        return True
+    delete = load_json(DELETE_PENDING_FILE) or {}
+    return bool(delete.get("name") and
+                now - (delete.get("created_at") or 0) <= 600)
+
+
+def _quick_pending_confirm_text(now=None):
+    now = now or time.time()
+    rows = confirm_list(now=now)
+    if not rows:
+        return "主人，现在没有待确认事项。"
+    lines = [f"主人，待确认事项有 {len(rows)} 件："]
+    for n, e in enumerate(rows, 1):
+        left = max(0, int((e.get("expires_at") or now) - now))
+        lines.append(
+            f"{n}. {e.get('summary')}\n"
+            f"   回 `确认 {e.get('code')}` 执行 / "
+            f"`取消 {e.get('code')}` 放弃（剩约 {left // 60} 分钟）")
+    return "\n\n".join(lines)
+
+
+def _quick_confirm_resolve_text(action, code, from_user=None):
+    return confirm_resolve(code, action,
+                           sender_id=from_user)["reply_text"]
+
+
+def _quick_cancel_confirm_text(from_user=None, now=None):
+    """裸「取消」: 统一待确认优先 (一条直接取消, 多条要口令),
+    否则清旧确认流 (死信重放/任务重试/删文件)。"""
+    now = now or time.time()
+    rows = confirm_list(now=now)
+    if len(rows) == 1:
+        return confirm_resolve(rows[0]["code"], "cancel",
+                               sender_id=from_user,
+                               now=now)["reply_text"]
+    if len(rows) > 1:
+        return ("主人，待确认有多件，怕取消错，"
+                "请带口令回『取消 口令』：\n\n"
+                + _quick_pending_confirm_text(now=now))
+    legacy = load_json(PENDING_CONFIRM_FILE) or {}
+    live = {k: v for k, v in legacy.items()
+            if isinstance(v, dict)
+            and now <= (v.get("expires_at") or 0)}
+    if live:
+        save_json(PENDING_CONFIRM_FILE, {}, mode=0o600)
+        names = {"dead_letter_replay": "死信重放",
+                 "task_retry": "任务重试"}
+        what = "、".join(names.get(k, k) for k in live)
+        return f"主人，已取消待确认的{what}，不会执行。"
+    delete = load_json(DELETE_PENDING_FILE) or {}
+    if delete.get("name"):
+        save_json(DELETE_PENDING_FILE, {}, mode=0o600)
+        return (f"主人，已取消删除『{delete.get('name')}』，"
+                "文件不会动。")
+    return "主人，现在没有待确认事项，不用取消。"
+
+
+def cmd_confirm(action, args):
+    if any(a in ("--help", "-h", "help") for a in args):
+        print("用法:\n"
+              "  confirm-request [--kind 类型] [--ttl 秒] -"
+              "  (摘要走 stdin, 细节可选第二段以 --- 分隔)\n"
+              "  confirm-list\n"
+              "  confirm-resolve <口令> confirm|cancel\n"
+              "  confirm-done <确认id>")
+        return 0
+    if action == "request":
+        kind, ttl, rest = "generic", None, []
+        i = 0
+        while i < len(args):
+            if args[i] == "--kind" and i + 1 < len(args):
+                kind = args[i + 1]; i += 2
+            elif args[i].startswith("--kind="):
+                kind = args[i].split("=", 1)[1]; i += 1
+            elif args[i] == "--ttl" and i + 1 < len(args):
+                ttl = int(args[i + 1]); i += 2
+            elif args[i].startswith("--ttl="):
+                ttl = int(args[i].split("=", 1)[1]); i += 1
+            else:
+                rest.append(args[i]); i += 1
+        raw = sys.stdin.read() if (not rest or "-" in rest) \
+            else " ".join(rest)
+        summary, sep, detail = raw.partition("\n---\n")
+        result = confirm_request(kind, summary.strip(),
+                                 detail=detail.strip() or None,
+                                 ttl=ttl)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result.get("ok") else 1
+    if action == "list":
+        rows = confirm_list()
+        print(json.dumps({
+            "ok": True, "summary": confirmations_summary(),
+            "pending": [{k: e.get(k) for k in
+                         ("id", "kind", "summary", "code", "status",
+                          "created_at", "expires_at")}
+                        for e in rows]}, ensure_ascii=False))
+        return 0
+    if action == "resolve":
+        if len(args) < 2 or args[1] not in ("confirm", "cancel"):
+            print(json.dumps({"ok": False,
+                              "error": "用法: confirm-resolve "
+                                       "<口令> confirm|cancel"},
+                             ensure_ascii=False))
+            return 1
+        result = confirm_resolve(args[0], args[1])
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result.get("ok") else 1
+    if action == "done":
+        if not args:
+            print(json.dumps({"ok": False,
+                              "error": "用法: confirm-done <确认id>"},
+                             ensure_ascii=False))
+            return 1
+        result = confirm_done(args[0])
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result.get("ok") else 1
+    print(json.dumps({"ok": False, "error": f"unknown: {action}"},
+                     ensure_ascii=False))
+    return 1
+
+
 def cmd_wait_next(args):
     """守候机制 (warm-wait): 回复完一批后轮询 inbox 等下一批。
     有未处理新消息输出 NEW_MESSAGES (worker 立即 claim-pending 继续,
@@ -10625,6 +11101,9 @@ def main():
         return cmd_proactive_send(sys.argv[2:] or ["-"])
     if cmd == "approval-remind":
         return cmd_approval_remind(sys.argv[2:])
+    if cmd in ("confirm-request", "confirm-list",
+               "confirm-resolve", "confirm-done"):
+        return cmd_confirm(cmd[len("confirm-"):], sys.argv[2:])
     if cmd == "wait-next":
         return cmd_wait_next(sys.argv[2:])
     if cmd == "smoke-test":
