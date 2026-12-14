@@ -29,6 +29,10 @@
   task-update   更新长任务进度 (用法: task-update <message_id> <当前进度...>)
   task-done     标记长任务完成 (用法: task-done <message_id> [结果...])
   task-list     列出进行中的长任务 (加 --all 连最近完成的也列)
+  link-cache-get 查链接总结缓存 (用法: link-cache-get <链接或分享文本> [--force];
+                命中回上次总结不重跑解析, 7 天过期, 隐私模式不查)
+  link-cache-put 存链接总结缓存 (用法: link-cache-put <链接> -, 总结走 stdin;
+                隐私模式不入缓存)
   claim         原子认领指定消息 (用法: claim <message_id...>)
   claim-pending 一步认领全部未处理消息并输出整批记录 (连发合并, 见优化 5)
   cleanup       定期清理过期记录/附件/日志 (见优化 7; --dry-run 只预览不删)
@@ -409,6 +413,7 @@ CLEANUP_STATE_FILE = os.path.join(HERE, "cleanup-state.json")
 MEMORY_STATE_FILE = os.path.join(HERE, "memory-state.json")
 MEMORY_POLICY_FILE = os.path.join(HERE, "MEMORY_POLICY.md")
 QUOTA_CACHE_FILE = os.path.join(HERE, "quota-cache.json")
+LINK_CACHE_FILE = os.path.join(HERE, "link-cache.json")
 PENDING_SAVE_FILE = os.path.join(HERE, "pending-save.json")
 SETTINGS_FILE = os.path.join(HERE, "settings.json")
 DISCONNECT_FILE = os.path.join(HERE, "disconnect-state.json")
@@ -1803,6 +1808,7 @@ _STATE_JSON_SPECS = [
     ("minutes-state.json", dict, True),
     ("pending-save.json", dict, True),
     ("quota-cache.json", dict, True),
+    ("link-cache.json", dict, True),
     ("disconnect-state.json", dict, True),
     ("cleanup-state.json", dict, True),
     ("memory-state.json", dict, True),
@@ -2674,6 +2680,10 @@ def task_start(message_id, description):
             "retry_count": 0,
             "percent": None,
             "stage": None,
+            "privacy": privacy_mode_on(),
+            "heartbeat_count": 0,
+            "heartbeat_last_at": None,
+            "heartbeat_last_attempt_at": None,
         }
         return tasks[str(message_id)], True
     return _tasks_locked(fn)
@@ -2736,6 +2746,267 @@ def task_update(message_id, progress, percent=None, stage=None,
     updated["_notify"] = {"sent": bool(result.get("ok")),
                           "error": result.get("error")}
     return updated
+
+
+# ---------- 长任务进度心跳 (2026-12-14 主人批准, 使用分析建议 1) ----------
+# poll 每轮检查: active 任务距上次真实进度 (updated_at/last_notify_at)
+# 或上次心跳满 3 分钟无更新, 主动推一句心跳, 之后每约 3 分钟一次;
+# 有真实进度更新自动重置计时。夜间安静抑制心跳 (完成通知照常);
+# 隐私任务只发泛称不带描述/阶段。done/failed/cancelled 立即停。
+# 发送失败也记 attempt 时间节流, 防每轮 poll 重试刷屏。
+
+TASK_HEARTBEAT_SECONDS = 180
+TASK_HEARTBEAT_MAX_PER_SWEEP = 3
+
+
+def _task_heartbeat_due(task, now):
+    if task.get("status") != "active":
+        return False
+    last = max(task.get("started_at") or 0,
+               task.get("updated_at") or 0,
+               task.get("last_notify_at") or 0,
+               task.get("heartbeat_last_at") or 0,
+               task.get("heartbeat_last_attempt_at") or 0)
+    return now - last >= TASK_HEARTBEAT_SECONDS
+
+
+def task_heartbeat_text(task, now, privacy=False):
+    minutes = max(1, int((now - (task.get("started_at") or now)) // 60))
+    if privacy or task.get("privacy"):
+        return (f"主人，有个长任务还在做，已进行约{minutes}分钟，"
+                "做完我马上汇报。")
+    desc = " ".join(str(task.get("description") or "长任务").split())[:60]
+    stage = " ".join(str(task.get("stage")
+                         or task.get("progress") or "").split())[:60]
+    pct = (f"（{task['percent']}%）"
+           if task.get("percent") is not None else "")
+    text = f"主人，{desc}还在做{pct}，已进行约{minutes}分钟"
+    if stage and stage != "已开始处理":
+        text += f"，当前阶段：{stage}"
+    return text + "。做完马上汇报。"
+
+
+def maybe_task_heartbeats(now=None, send_fn=None):
+    """poll 每轮调用。返回本次心跳结果列表 (含抑制原因)。"""
+    now = time.time() if now is None else now
+    try:
+        active = task_list()
+    except Exception:
+        return []
+    due = [t for t in active if _task_heartbeat_due(t, now)]
+    if not due:
+        return []
+    try:
+        quiet = is_quiet_now(now)
+    except Exception:
+        quiet = False
+    if quiet:
+        return [{"message_id": t.get("message_id"), "sent": False,
+                 "reason": "quiet_hours"} for t in due]
+    try:
+        privacy = privacy_mode_on()
+    except Exception:
+        privacy = False
+    send = send_fn or (lambda text: _proactive_send_core(text))
+    results = []
+    for task in due[:TASK_HEARTBEAT_MAX_PER_SWEEP]:
+        mid = str(task.get("message_id"))
+        # 发送前复核仍 active 且仍到期 (防刚 done 又发心跳)
+        fresh = task_status(mid)
+        if not fresh or not _task_heartbeat_due(fresh, now):
+            results.append({"message_id": mid, "sent": False,
+                            "reason": "no_longer_due"})
+            continue
+        result = send(task_heartbeat_text(fresh, now, privacy)) or {}
+        ok = bool(result.get("ok")) and not result.get("silent_drop")
+        def mark(tasks, mid=mid, ok=ok):
+            t = tasks.get(mid)
+            if not t or t.get("status") != "active":
+                return None, False
+            t["heartbeat_last_attempt_at"] = int(now)
+            if ok:
+                t["heartbeat_last_at"] = int(now)
+                t["heartbeat_count"] = int(t.get("heartbeat_count")
+                                           or 0) + 1
+            return dict(t), True
+        _tasks_locked(mark)
+        log(f"heartbeat: task={mid} ok={ok}")
+        results.append({"message_id": mid, "sent": ok,
+                        "error": result.get("error")})
+    return results
+
+
+def task_heartbeat_summary(now=None):
+    now = time.time() if now is None else now
+    try:
+        active = task_list()
+    except Exception:
+        active = []
+    lasts = [t["heartbeat_last_at"] for t in active
+             if t.get("heartbeat_last_at")]
+    next_due = None
+    for t in active:
+        last = max(t.get("started_at") or 0, t.get("updated_at") or 0,
+                   t.get("last_notify_at") or 0,
+                   t.get("heartbeat_last_at") or 0,
+                   t.get("heartbeat_last_attempt_at") or 0)
+        wait = max(0, int(last + TASK_HEARTBEAT_SECONDS - now))
+        next_due = wait if next_due is None else min(next_due, wait)
+    try:
+        quiet = is_quiet_now(now)
+    except Exception:
+        quiet = False
+    return {"interval_seconds": TASK_HEARTBEAT_SECONDS,
+            "active_tasks": len(active),
+            "due_now": sum(1 for t in active
+                           if _task_heartbeat_due(t, now)),
+            "quiet_suppressed": quiet,
+            "last_heartbeat_at": max(lasts) if lasts else None,
+            "heartbeats_sent_active": sum(
+                int(t.get("heartbeat_count") or 0) for t in active),
+            "next_due_in_seconds": next_due}
+
+
+# ---------- 链接去重缓存 (2026-12-14 主人批准, 使用分析建议 2) ----------
+# 同一链接重复发直接给上次总结不重跑解析。缓存 link-cache.json
+# (0600): 链接规范化后 sha256 作键, 存总结/时间/命中数, 7 天过期,
+# 上限 200 条。隐私模式不查不存; 主人说「重新解析」worker 带
+# --force 绕过。只存 worker 生成的总结, 不存页面原文。
+
+LINK_CACHE_TTL_SECONDS = 7 * 86400
+LINK_CACHE_MAX_ENTRIES = 200
+_LINK_TRACKING_PARAMS = ("utm_source", "utm_medium", "utm_campaign",
+                         "utm_term", "utm_content", "spm", "from",
+                         "share_token", "timestamp")
+
+
+def normalize_link(raw):
+    m = re.search(r"https?://[^\s<>\"']+", str(raw or ""))
+    if not m:
+        return None
+    url = m.group(0).rstrip("，。；：、）】》.!?;:,)")
+    try:
+        p = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    if not p.netloc:
+        return None
+    query = [(k, v) for k, v in urllib.parse.parse_qsl(p.query)
+             if k not in _LINK_TRACKING_PARAMS]
+    return urllib.parse.urlunsplit(
+        (p.scheme.lower(), p.netloc.lower(),
+         p.path.rstrip("/") or "/", urllib.parse.urlencode(query), ""))
+
+
+def _link_cache_locked(fn):
+    fd = os.open(LINK_CACHE_FILE + ".lock",
+                 os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        data = load_json(LINK_CACHE_FILE) or {}
+        if not isinstance(data, dict):
+            data = {}
+        result, changed = fn(data)
+        if changed:
+            save_json(LINK_CACHE_FILE, data, mode=0o600)
+        return result
+    finally:
+        os.close(fd)
+
+
+def _link_cache_prune(data, now):
+    for key in [k for k, v in data.items()
+                if not isinstance(v, dict)
+                or now - (v.get("cached_at") or 0)
+                > LINK_CACHE_TTL_SECONDS]:
+        data.pop(key, None)
+    if len(data) > LINK_CACHE_MAX_ENTRIES:
+        oldest = sorted(data.items(),
+                        key=lambda kv: kv[1].get("cached_at") or 0)
+        for key, _ in oldest[:len(data) - LINK_CACHE_MAX_ENTRIES]:
+            data.pop(key, None)
+
+
+def link_cache_get(raw, force=False, now=None):
+    now = time.time() if now is None else now
+    url = normalize_link(raw)
+    if not url:
+        return {"ok": False, "hit": False, "error": "没找到链接"}
+    if privacy_mode_on():
+        return {"ok": True, "hit": False, "url": url,
+                "reason": "privacy_mode"}
+    if force:
+        return {"ok": True, "hit": False, "url": url,
+                "reason": "forced_reparse"}
+    key = hashlib.sha256(url.encode("utf-8")).hexdigest()
+    def fn(data):
+        _link_cache_prune(data, now)
+        entry = data.get(key)
+        if not entry:
+            return {"ok": True, "hit": False, "url": url}, True
+        entry["hits"] = int(entry.get("hits") or 0) + 1
+        entry["last_hit_at"] = int(now)
+        return {"ok": True, "hit": True, "url": url,
+                "summary": entry.get("summary"),
+                "cached_at": entry.get("cached_at"),
+                "age_seconds": int(now - (entry.get("cached_at") or now)),
+                "hits": entry["hits"]}, True
+    return _link_cache_locked(fn)
+
+
+def link_cache_put(raw, summary, now=None):
+    now = time.time() if now is None else now
+    url = normalize_link(raw)
+    summary = str(summary or "").strip()
+    if not url:
+        return {"ok": False, "error": "没找到链接"}
+    if not summary:
+        return {"ok": False, "error": "总结为空"}
+    if privacy_mode_on():
+        return {"ok": True, "stored": False, "reason": "privacy_mode"}
+    key = hashlib.sha256(url.encode("utf-8")).hexdigest()
+    def fn(data):
+        _link_cache_prune(data, now)
+        old = data.get(key) or {}
+        data[key] = {"url": url, "summary": summary[:4000],
+                     "cached_at": int(now),
+                     "hits": int(old.get("hits") or 0),
+                     "last_hit_at": old.get("last_hit_at")}
+        _link_cache_prune(data, now)
+        return {"ok": True, "stored": True, "url": url,
+                "entries": len(data)}, True
+    return _link_cache_locked(fn)
+
+
+def link_cache_summary(now=None):
+    now = time.time() if now is None else now
+    data = load_json(LINK_CACHE_FILE) or {}
+    if not isinstance(data, dict):
+        data = {}
+    fresh = [v for v in data.values() if isinstance(v, dict)
+             and now - (v.get("cached_at") or 0)
+             <= LINK_CACHE_TTL_SECONDS]
+    return {"entries": len(fresh),
+            "ttl_days": LINK_CACHE_TTL_SECONDS // 86400,
+            "total_hits": sum(int(v.get("hits") or 0) for v in fresh)}
+
+
+def cmd_link_cache(action, args):
+    force = "--force" in args
+    rest = [a for a in args if a != "--force"]
+    if action == "get":
+        result = link_cache_get(" ".join(rest), force=force)
+    else:
+        if not rest:
+            print(json.dumps({"ok": False, "error": "missing link"},
+                             ensure_ascii=False))
+            return 1
+        summary = sys.stdin.read() if len(rest) < 2 or rest[1] == "-" \
+            else " ".join(rest[1:])
+        result = link_cache_put(rest[0], summary)
+    print(json.dumps(result, ensure_ascii=False))
+    return 0 if result.get("ok") else 1
+
 
 
 def task_fail(message_id, error=""):
@@ -3531,6 +3802,9 @@ def collect_health(now=None, with_probe=False):
         "unknown_senders": unknown_senders_summary(),
         "dead_letter": dead_letter_summary(),
         "approval_reminder": approval_reminder_summary(now),
+        "task_heartbeat": task_heartbeat_summary(now),
+        "link_cache": link_cache_summary(now),
+        "quota_cache": quota_freshness(now),
         "whitelist_senders": len(allowed_senders()),
         "failed_tasks": len(failed_task_list()),
         "agent_backlog": agent_backlog_info(now),
@@ -5360,6 +5634,11 @@ def cmd_poll():
             maybe_push_due_reminders(reminder_push_state)
         except Exception as e:
             log(f"reminder: due push failed err={e}")
+        # 长任务进度心跳: 超 3 分钟无真实进度自动推一句 (夜间抑制)
+        try:
+            maybe_task_heartbeats()
+        except Exception as e:
+            log(f"heartbeat: sweep failed err={e}")
         update_health_state(fail_streak=fail_streak)
         if time.time() - last_alert_check >= 60:
             last_alert_check = time.time()
@@ -6816,6 +7095,13 @@ def cmd_daily_stats(args):
 
 SAVEABLE_TYPES = ("image", "file", "video")
 SAVE_HINT_TEXT = "回『存』存文件床拿直链，或直接说要我怎么处理（如转 Word/PDF、总结、提取文字）。"
+# 图片动作合并一行 (2026-12-14 使用分析建议 3): 可做动作只占
+# ack 的第二行, 与附件合并确认同一条消息, 不另发第二条。
+ATTACHMENT_ACTION_HINTS = {
+    "image": "可回：`存` 存文件床 · `转文字` 提取文字 · 说『描述一下』看图，或直接说要我怎么处理。",
+    "file": "可回：`存` 存文件床 · `转 PDF` · `压缩`，或直接说要我怎么处理（如总结、提取文字）。",
+    "video": "可回：`存` 存文件床，或直接说要我怎么处理（如总结内容）。",
+}
 SAVE_HINT_COOLDOWN_SECONDS = 45
 _last_save_hint_at = {}
 
@@ -7033,7 +7319,8 @@ def maybe_send_ack(token, base, to_user, record):
         if category in ("image", "file", "video"):
             # 无指令附件: 一条合并确认, 可选操作只占一行,
             # 不再另发「要存文件床吗」第二条
-            ack_text = ack_text + "\n" + SAVE_HINT_TEXT
+            ack_text = ack_text + "\n" + ATTACHMENT_ACTION_HINTS.get(
+                category, SAVE_HINT_TEXT)
     else:
         return
     result = send_text_with(token, base, to_user, ack_text,
@@ -8286,10 +8573,74 @@ def cmd_quota_refresh():
     return 0 if cache else 1
 
 
-def _quick_quota_text():
-    """「额度」秒回缓存: poll 每个整点自动查真实数字写入
-    quota-cache.json, 主人发「最新额度」时 worker 也会即时刷新。
-    无缓存/缓存损坏时回固定说明, 两种情况都附最新额度提示。"""
+# 额度新鲜度分级 (2026-12-14 主人批准, 使用分析建议 4):
+# fresh <=70 分钟 (整点刷新+宽限) 正常秒回; stale 70 分钟-3 小时
+# 标注有点旧并后台刷新; very_stale >3 小时/无缓存 强标注。
+# 秒回不阻塞: 刷新走后台线程, 失败保留旧缓存并如实标注截至时间,
+# 同进程 5 分钟内只触发一次防重复刷新。
+QUOTA_FRESH_SECONDS = 70 * 60
+QUOTA_STALE_SECONDS = 3 * 3600
+_quota_bg_state = {"last_trigger": 0.0, "running": False}
+
+
+def quota_freshness(now=None):
+    now = time.time() if now is None else now
+    cache = load_json(QUOTA_CACHE_FILE) or {}
+    try:
+        updated = datetime.fromisoformat(str(cache.get("updated_at")))
+        age = int(now - updated.timestamp())
+        if not str(cache.get("text") or "").strip():
+            raise ValueError("empty")
+    except Exception:
+        return {"level": "missing", "age_seconds": None,
+                "updated_at": None}
+    level = ("fresh" if age <= QUOTA_FRESH_SECONDS else
+             "stale" if age <= QUOTA_STALE_SECONDS else "very_stale")
+    return {"level": level, "age_seconds": age,
+            "updated_at": cache.get("updated_at")}
+
+
+def _trigger_quota_bg_refresh(now=None, refresh_fn=None):
+    """后台刷新额度缓存 (不阻塞秒回)。返回是否已触发。"""
+    now = time.time() if now is None else now
+    if _quota_bg_state["running"] or \
+            now - _quota_bg_state["last_trigger"] < 300:
+        return False
+    _quota_bg_state["last_trigger"] = now
+    fn = refresh_fn or refresh_quota_cache
+    if refresh_fn is not None:  # 测试注入: 同步执行便于断言
+        try:
+            fn()
+        except Exception as e:
+            log(f"quota: bg refresh failed err={e}")
+        return True
+    import threading
+    def run():
+        _quota_bg_state["running"] = True
+        try:
+            fn()
+        except Exception as e:
+            log(f"quota: bg refresh failed err={e}")
+        finally:
+            _quota_bg_state["running"] = False
+    threading.Thread(target=run, daemon=True,
+                     name="quota-bg-refresh").start()
+    return True
+
+
+def _quota_age_text(age):
+    if age is None:
+        return "未知"
+    if age < 3600:
+        return f"约{max(1, age // 60)}分钟前"
+    return f"约{age / 3600:.1f}小时前"
+
+
+def _quick_quota_text(now=None, refresh_fn=None):
+    """「额度」秒回缓存并按新鲜度分级标注; 旧了后台自动刷新,
+    不阻塞回复; 刷新失败保留旧数并如实标注截至时间。"""
+    now = time.time() if now is None else now
+    fresh = quota_freshness(now)
     try:
         with open(QUOTA_CACHE_FILE, encoding="utf-8") as f:
             cache = json.load(f)
@@ -8298,12 +8649,27 @@ def _quick_quota_text():
         if not text:
             raise ValueError("empty quota cache text")
         stamp = f"{updated.month}月{updated.day}日 {updated:%H:%M}"
-        return (f"主人，额度（截至 {stamp}）：\n\n> {text}\n\n"
+        level = fresh["level"]
+        if level == "fresh":
+            note = ""
+        elif level == "stale":
+            _trigger_quota_bg_refresh(now, refresh_fn)
+            note = (f"\n\n（这份数据有点旧，{_quota_age_text(fresh['age_seconds'])}"
+                    "的；我已在后台刷新，稍后再发 `额度` 看新数，"
+                    "刷新失败会保留上面的截至时间。）")
+        else:
+            _trigger_quota_bg_refresh(now, refresh_fn)
+            note = (f"\n\n（这份数据已经很旧了，{_quota_age_text(fresh['age_seconds'])}"
+                    "的，可能不准；我已在后台刷新，稍后再发 `额度` "
+                    "看新数，或发 `最新额度` 立刻查。）")
+        return (f"主人，额度（截至 {stamp}）：\n\n> {text}{note}\n\n"
                 f"{QUOTA_LATEST_HINT}")
     except Exception:
-        return ("主人，微信这边看不到具体的额度数字，我没法给你报准数。"
-                "在主聊天里问我，或者打开 App 的订阅/用量页面就能看到"
-                "本周用了多少、什么时候重置。\n"
+        _trigger_quota_bg_refresh(now, refresh_fn)
+        return ("主人，微信这边暂时没有可用的额度缓存，我已在后台"
+                "刷新，稍后再发 `额度` 试试；也可以在主聊天里问我，"
+                "或者打开 App 的订阅/用量页面看本周用了多少、"
+                "什么时候重置。\n"
                 f"{QUOTA_LATEST_HINT}")
 
 
@@ -10253,6 +10619,8 @@ def main():
         return cmd_memory_consolidated(sys.argv[2:])
     if cmd == "quota-refresh":
         return cmd_quota_refresh()
+    if cmd in ("link-cache-get", "link-cache-put"):
+        return cmd_link_cache(cmd[len("link-cache-"):], sys.argv[2:])
     if cmd == "proactive-send":
         return cmd_proactive_send(sys.argv[2:] or ["-"])
     if cmd == "approval-remind":
