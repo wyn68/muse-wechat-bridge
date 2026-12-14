@@ -1,5 +1,5 @@
 e8be0b814c5031b01ea8a778d1137378e1a2479cf39071d18529a2674085478a  README-安装说明.md
-1835c8117c2832b2e064ce83319d7a980e5f7702621902a1b80624ac4202cec5  home/hooks/definitions/wechat-inbox.json
+e3322b40b8c664fce2bdf47f842cfe9f955fda19ce597e042001ed6d391752c8  home/hooks/definitions/wechat-inbox.json
 8061abe0ff00db00d3f3afbe85ece49809d4134a30bbb5bdf0c47980c753b025  home/hooks/scripts/wechat-inbox.sh
 74df3aaf31acfcea37118f0932185c0ff493dadb27163a84ca2adc6ffaf36132  home/workspace/muse-wechat-bridge/MEMORY_POLICY.md
 27d62d873f75a7234a3ce95d3e6aef40433bdf3644db582f5630d505b093a669  home/workspace/muse-wechat-bridge/__pycache__/bridge.cpython-312.pyc
@@ -18,7 +18,7 @@ cb0b3a6616586bb2734d5ffacb5ff5155828508d6569c734e1bb6daab4b93774  home/workspace
 f74bbb2843632dada8b41a5c4127999d1a84649a32133374218a99af2a2bce0e  home/workspace/muse-wechat-bridge/hook-features/polish.md
 644570d2c9943aeaafa9cc45d349c190843f54f65dc909d8a6e63bb9ffe72de0  home/workspace/muse-wechat-bridge/hook-features/qr.md
 64efb380f8dd408fd5ed37dc9411b649b1f3223c11a934c407e42b8a9b8fb482  home/workspace/muse-wechat-bridge/hook-features/quota.md
-1a558d3f439e4f5e0c442548273dea62da38f9adec5a255c7d193e81287c0ffb  home/workspace/muse-wechat-bridge/hook-features/reliability.md
+1a6238656661831dbbb2c47091d609a2a0220c4db760dd1a44b7e15fc395a5e0  home/workspace/muse-wechat-bridge/hook-features/reliability.md
 4f9834434abb32d901bc13210c3dc26df26a0595a288e307d9f0f62d168c587e  home/workspace/muse-wechat-bridge/hook-features/reminder.md
 b8cacf01abb1379eb90f8466f61d8d6d1eec3e11fee3b5414800628092a70037  home/workspace/muse-wechat-bridge/hook-features/screenshot.md
 b12c377545cb60ec0892131ebccdc1b2104f5a6800b02471048a8c8963c068bb  home/workspace/muse-wechat-bridge/hook-features/selfheal.md
